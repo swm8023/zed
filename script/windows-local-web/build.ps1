@@ -75,6 +75,7 @@ try {
         if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)." }
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'index.html') -Destination (Join-Path $web 'index.html')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'wheelmaker.html') -Destination (Join-Path $web 'wheelmaker.html')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'workspace_state.js') -Destination (Join-Path $web 'workspace_state.js')
         $builtinThemes = Join-Path $web 'builtin-themes'
         New-Item -ItemType Directory -Force -Path $builtinThemes | Out-Null
         foreach ($family in 'ayu', 'gruvbox', 'one') {

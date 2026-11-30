@@ -23,22 +23,48 @@ use remote::{
     SshConnectionOptions,
 };
 use rpc::proto::Envelope;
+use sqlez::remote_sql::BrowserDraft;
 use ui::PopoverMenuHandle;
 use util::paths::{PathStyle, RemotePathBuf};
 use wasm_bindgen::{JsCast as _, closure::Closure};
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 use workspace::notifications::DetachAndPromptErr as _;
 
+#[derive(Clone)]
+struct ActiveWorkspace {
+    handle: gpui::WindowHandle<workspace::MultiWorkspace>,
+    cx: AsyncApp,
+    connected: Arc<AtomicBool>,
+}
+
 thread_local! {
-    static SWITCH_WINDOW: RefCell<Option<(gpui::WindowHandle<workspace::MultiWorkspace>, AsyncApp)>> =
-        const { RefCell::new(None) };
+    static ACTIVE_WORKSPACE: RefCell<Option<ActiveWorkspace>> = const { RefCell::new(None) };
+}
+
+fn active_workspace() -> Result<ActiveWorkspace> {
+    ACTIVE_WORKSPACE
+        .with_borrow(Clone::clone)
+        .context("No active Zed workspace")
+}
+
+pub fn is_healthy() -> bool {
+    let Ok(mut active) = active_workspace() else {
+        return false;
+    };
+    active.connected.load(Ordering::Acquire)
+        && active
+            .handle
+            .update(&mut active.cx, |_, _, cx| {
+                !cx.global::<super::BrowserPlatform>()
+                    .0
+                    .graphics_device_lost()
+            })
+            .unwrap_or(false)
 }
 
 pub async fn prepare_switch() -> Result<bool> {
-    let (handle, mut cx) = SWITCH_WINDOW
-        .with_borrow(|window| window.clone())
-        .context("No active Zed workspace")?;
-    let decision = handle.update(&mut cx, |multi, window, cx| {
+    let mut active = active_workspace()?;
+    let decision = active.handle.update(&mut active.cx, |multi, window, cx| {
         multi.workspace().clone().update(cx, |workspace, cx| {
             workspace.prepare_to_close(workspace::CloseIntent::ReplaceWindow, window, cx)
         })
@@ -171,6 +197,10 @@ impl Drop for Socket {
 
 #[async_trait(?Send)]
 impl RemoteConnection for Connection {
+    fn supports_reconnect(&self) -> bool {
+        false
+    }
+
     fn start_proxy(
         &self,
         _identifier: String,
@@ -426,6 +456,8 @@ pub fn open(
     arch: RemoteArch,
     endpoint: String,
     app_state: Arc<workspace::AppState>,
+    restore_layout: bool,
+    remaining_drafts: Vec<BrowserDraft>,
     cx: &mut App,
 ) -> Task<Result<()>> {
     cx.spawn(async move |cx| {
@@ -478,6 +510,13 @@ pub fn open(
         )
         .await?;
         let mut window_context = window.update(cx, |_, window, cx| window.to_async(cx))?;
+        for draft in remaining_drafts {
+            if let Err(error) =
+                restore_remaining_draft(&workspace, &mut window_context, draft).await
+            {
+                log::warn!("Could not reopen a browser draft: {error:#}");
+            }
+        }
         let project_panel =
             project_panel::ProjectPanel::load(workspace.downgrade(), window_context.clone())
                 .await?;
@@ -492,8 +531,10 @@ pub fn open(
             workspace.add_panel(outline_panel, window, cx);
             workspace.add_panel(git_panel, window, cx);
             workspace.finish_dock_restoration(cx);
-            workspace.open_panel::<git_ui::git_panel::GitPanel>(window, cx);
-            workspace.open_panel::<project_panel::ProjectPanel>(window, cx);
+            if !restore_layout {
+                workspace.open_panel::<git_ui::git_panel::GitPanel>(window, cx);
+                workspace.open_panel::<project_panel::ProjectPanel>(window, cx);
+            }
             let search_button = cx.new(|_| search::search_status_button::SearchButton::new());
             let lsp_menu = PopoverMenuHandle::default();
             let lsp_button =
@@ -524,8 +565,56 @@ pub fn open(
                 workspace.show_worktree_trust_security_modal(false, window, cx);
             });
         })?;
-        install_browser_shortcuts(window, app_state, connected, cx)?;
-        SWITCH_WINDOW.with_borrow_mut(|active| *active = Some((window, cx.clone())));
+        install_browser_shortcuts(window, app_state, connected.clone(), cx)?;
+        ACTIVE_WORKSPACE.with_borrow_mut(|active| {
+            *active = Some(ActiveWorkspace {
+                handle: window,
+                cx: cx.clone(),
+                connected,
+            });
+        });
         Ok(())
     })
+}
+
+async fn restore_remaining_draft(
+    workspace: &gpui::Entity<workspace::Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+    draft: BrowserDraft,
+) -> Result<()> {
+    let Some(contents) = draft.contents else {
+        return Ok(());
+    };
+    if let Some(path) = draft.path {
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(PathBuf::from(path), Default::default(), window, cx)
+            })?
+            .await;
+        if let Ok(item) = item
+            && let Some(editor) = item.downcast::<editor::Editor>()
+        {
+            workspace.update_in(cx, |_, _, cx| {
+                if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {
+                    buffer.update(cx, |buffer, cx| {
+                        editor::items::restore_browser_draft(buffer, contents, draft.mtime, cx);
+                    });
+                }
+            })?;
+            return Ok(());
+        }
+    }
+
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let buffer = project
+        .update(cx, |project, cx| project.create_buffer(None, true, cx))
+        .await?;
+    workspace.update_in(cx, |workspace, window, cx| {
+        buffer.update(cx, |buffer, cx| {
+            editor::items::restore_browser_draft(buffer, contents, None, cx)
+        });
+        let editor = cx.new(|cx| editor::Editor::for_buffer(buffer, Some(project), window, cx));
+        workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+    })?;
+    Ok(())
 }

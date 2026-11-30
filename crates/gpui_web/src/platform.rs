@@ -145,6 +145,14 @@ struct WebPlatformCallbacks {
 }
 
 impl WebPlatform {
+    /// Whether the browser's initialized graphics device has been lost.
+    pub fn graphics_device_lost(&self) -> bool {
+        self.wgpu_context
+            .borrow()
+            .as_ref()
+            .is_some_and(WgpuContext::device_lost)
+    }
+
     pub fn new(allow_multi_threading: bool) -> Self {
         Self::new_with_backend(allow_multi_threading, WebBackendPreference::Auto)
     }

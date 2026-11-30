@@ -1526,6 +1526,23 @@ impl SerializableItem for Editor {
                 language,
                 mtime,
             };
+            #[cfg(target_family = "wasm")]
+            if serialize_dirty_buffers {
+                use db::sqlez::remote_sql::{BrowserDraft, mirror_browser_draft};
+                mirror_browser_draft(BrowserDraft {
+                    workspace_id: workspace_id.into(),
+                    item_id,
+                    path: editor
+                        .abs_path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    contents: editor.contents.clone(),
+                    language: editor.language.clone(),
+                    mtime: editor
+                        .mtime
+                        .and_then(|mtime| mtime.to_seconds_and_nanos_for_persistence()),
+                });
+            }
             log::debug!("Serializing editor {item_id:?} in workspace {workspace_id:?}");
             db.save_serialized_editor(item_id, workspace_id, editor)
                 .await
@@ -2388,6 +2405,21 @@ fn restore_serialized_buffer_contents(
     if let Some(entry) = buffer.peek_undo_stack() {
         buffer.forget_transaction(entry.transaction_id());
     }
+}
+
+#[cfg(target_family = "wasm")]
+pub fn restore_browser_draft(
+    buffer: &mut Buffer,
+    contents: String,
+    mtime: Option<(u64, u32)>,
+    cx: &mut Context<Buffer>,
+) {
+    restore_serialized_buffer_contents(
+        buffer,
+        contents,
+        mtime.map(|(seconds, nanos)| MTime::from_seconds_and_nanos(seconds, nanos)),
+        cx,
+    );
 }
 
 fn serialize_path_key(path_key: &PathKey) -> proto::PathKey {

@@ -71,5 +71,5 @@ uuid = { workspace = true, features = ["v4", "js"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 wasm_rpc.workspace = true
-web-sys = { workspace = true, features = ["BinaryType", "Document", "Element", "KeyboardEvent", "Location", "MessageEvent", "Url", "WebSocket", "Window"] }
+web-sys = { workspace = true, features = ["BinaryType", "Document", "Element", "Event", "KeyboardEvent", "Location", "MessageEvent", "Url", "WebSocket", "Window"] }
 workspace.workspace = true

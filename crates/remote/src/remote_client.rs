@@ -617,6 +617,11 @@ impl RemoteClient {
             | State::ServerNotRunning => unreachable!(),
         };
 
+        if !remote_connection.supports_reconnect() {
+            self.set_state(State::ReconnectExhausted, cx);
+            return Ok(());
+        }
+
         let attempts = attempts + 1;
         if attempts > MAX_RECONNECT_ATTEMPTS {
             log::error!(
@@ -1445,6 +1450,9 @@ pub trait RemoteConnection: Send + Sync {
     ) -> Task<Result<()>>;
     async fn kill(&self) -> Result<()>;
     fn has_been_killed(&self) -> bool;
+    fn supports_reconnect(&self) -> bool {
+        true
+    }
     fn shares_network_interface(&self) -> bool {
         false
     }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 #[cfg(target_family = "wasm")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static SQL_ENDPOINT: OnceLock<String> = OnceLock::new();
 #[cfg(target_family = "wasm")]
@@ -19,6 +19,31 @@ static SQL_CLIENT_ID: OnceLock<String> = OnceLock::new();
 static ASYNC_SQL_CLIENT: OnceLock<wasm_rpc::RpcClient> = OnceLock::new();
 #[cfg(target_family = "wasm")]
 static DATABASE_PREPARED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_family = "wasm")]
+static WRITE_REVISION: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_family = "wasm")]
+pub fn write_revision() -> u32 {
+    WRITE_REVISION.load(Ordering::Relaxed)
+}
+
+#[cfg(target_family = "wasm")]
+#[derive(Deserialize, Serialize)]
+pub struct BrowserDraft {
+    pub workspace_id: i64,
+    pub item_id: u64,
+    pub path: Option<String>,
+    pub contents: Option<String>,
+    pub language: Option<String>,
+    pub mtime: Option<(u64, u32)>,
+}
+
+#[cfg(target_family = "wasm")]
+pub fn mirror_browser_draft(draft: BrowserDraft) {
+    if let Ok(payload) = serde_json::to_string(&draft) {
+        let _ = store_browser_draft(&payload);
+    }
+}
 
 /// Override the SQL HTTP endpoint (default: same-origin `/sql`).
 pub fn set_sql_endpoint(url: impl Into<String>) {
@@ -234,6 +259,7 @@ pub fn query(sql: &str, params: &[SqlParam]) -> Result<SqlQueryResult> {
         if is_pure_select(sql) {
             read_cache_put(sql, &params_json, &result);
         } else {
+            WRITE_REVISION.fetch_add(1, Ordering::Relaxed);
             read_cache_clear();
             if touches_common_store(sql) {
                 read_cache::apply_common_write(sql, &params_json);
@@ -312,6 +338,7 @@ pub async fn execute_async(sql: &str, params: &[SqlParam]) -> Result<SqlQueryRes
     )
     .await?;
     let result = parse_query_result(value)?;
+    WRITE_REVISION.fetch_add(1, Ordering::Relaxed);
     read_cache_clear();
     if touches_common_store(sql) {
         read_cache::apply_common_write(sql, &params_json);
@@ -363,6 +390,7 @@ pub async fn execute_batch_async(queries: Vec<SqlBatchQuery>) -> Result<()> {
         .context("build asynchronous SQL batch parameters")?,
     )
     .await?;
+    WRITE_REVISION.fetch_add(1, Ordering::Relaxed);
     read_cache_clear();
     Ok(())
 }
@@ -698,8 +726,14 @@ export function zedSqlKeepalive(endpoint, payload) {
         keepalive: true,
     }).catch(error => console.error("keepalive SQL request failed", error));
 }
+export function zedStoreBrowserDraft(payload) {
+    globalThis.zedStoreBrowserDraft?.(payload);
+}
 "#)]
 extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = zedStoreBrowserDraft)]
+    fn store_browser_draft(payload: &str) -> Result<(), wasm_bindgen::JsValue>;
+
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = zedSqlKeepalive)]
     fn start_sql_keepalive(
         endpoint: &str,

@@ -37,6 +37,76 @@ function report(type, detail = {}) {
     if (managed) parent.postMessage({ type, ...detail }, location.origin);
 }
 
+const storageKey = managed ? window.frameElement?.dataset : null;
+const workspaceStorage = storageKey?.project && storageKey.tab
+    ? import(new URL("workspace_state.js", assetBase).href) : null;
+let stateCompatible = true;
+window.addEventListener("zed-web-state-incompatible", () => { stateCompatible = false; });
+if (workspaceStorage) {
+    window.zedStoreBrowserDraft = payload => {
+        if (!stateCompatible || storageKey.pending !== undefined) return;
+        workspaceStorage.then(storage => storage.saveDraft(storageKey.project, storageKey.tab, JSON.parse(payload)))
+            .catch(error => console.warn("Could not save the browser draft", error));
+    };
+}
+
+async function loadWorkspaceState() {
+    if (!workspaceStorage) return undefined;
+    try {
+        const storage = await workspaceStorage;
+        return await storage.loadState(storageKey.project, storageKey.tab, storageKey.previousTab);
+    } catch (error) {
+        console.warn("Could not load browser workspace state", error);
+    }
+}
+
+function monitorWorkspace(editor) {
+    let saving = false;
+    let lastRevision;
+    let failedChecks = 0;
+    let storageError = false;
+    async function check() {
+        let healthy = false;
+        try { healthy = editor.workspace_is_healthy(); }
+        catch (error) { console.error(error); }
+        if (!document.hidden) {
+            if (healthy) {
+                failedChecks = 0;
+                report("zed-alive");
+            } else if (++failedChecks >= 2) {
+                report("zed-interrupted");
+            }
+        }
+        if (!workspaceStorage || !stateCompatible || storageKey.pending !== undefined || saving || !healthy) return;
+        const revision = editor.workspace_state_revision();
+        if (revision === lastRevision) return;
+        saving = true;
+        try {
+            const workspace = await editor.capture_workspace_state();
+            if (workspace != null) {
+                const storage = await workspaceStorage;
+                await storage.saveState(storageKey.project, storageKey.tab, { workspace });
+                lastRevision = revision;
+                storageError = false;
+            }
+        } catch (error) {
+            if (!storageError) console.warn("Could not save browser workspace state", error);
+            storageError = true;
+        } finally {
+            saving = false;
+        }
+    }
+    setInterval(check, 1000);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("error", event => {
+        if (event.error instanceof WebAssembly.RuntimeError) report("zed-interrupted");
+    });
+    window.addEventListener("unhandledrejection", event => {
+        if (event.reason instanceof WebAssembly.RuntimeError) report("zed-interrupted");
+    });
+    check();
+}
+
 function encodeBase64(bytes) {
     if (typeof bytes.toBase64 === "function") return bytes.toBase64();
     let characters = "";
@@ -145,14 +215,24 @@ try {
     } else {
         if (!response.ok) throw new Error("Could not load the workspace configuration.");
         const { workspace, architecture } = await response.json();
-        const [editor, profile] = await Promise.all([
+        const [editor, profile, savedState] = await Promise.all([
             import(new URL("zed_web_workspace.js", assetBase).href).then(async ({ default: init, ...editor }) => {
                 await init();
                 return editor;
             }),
             loadProfile(),
+            loadWorkspaceState(),
         ]);
-        await editor.start_workspace(workspace, architecture, profile, managed ? sessionPath : undefined);
+        await editor.start_workspace(workspace, architecture, profile, managed ? sessionPath : undefined,
+            savedState?.workspace, savedState?.drafts?.length ? JSON.stringify(savedState.drafts) : undefined);
+        if (stateCompatible && savedState?.drafts?.some(draft => draft.tab !== storageKey.tab)) {
+            try {
+                const storage = await workspaceStorage;
+                await Promise.all(savedState.drafts.map(draft => storage.saveDraft(storageKey.project, storageKey.tab, draft)));
+            } catch (error) {
+                console.warn("Could not retain restored browser drafts", error);
+            }
+        }
         status.hidden = true;
         if (managed) {
             window.addEventListener("message", async event => {
@@ -164,7 +244,8 @@ try {
                 }
             });
         }
-        report("zed-ready");
+        report("zed-ready", { recovery: true });
+        if (managed) monitorWorkspace(editor);
     }
 } catch (error) {
     status.setAttribute("role", "alert");

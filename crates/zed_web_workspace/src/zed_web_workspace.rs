@@ -2,6 +2,7 @@
 
 mod global_config;
 mod windows_loopback;
+mod workspace_state;
 
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -24,12 +25,18 @@ use workspace::{AppState, Workspace, WorkspaceStore};
 
 use global_config::GlobalConfig;
 
+struct BrowserPlatform(Rc<gpui_web::WebPlatform>);
+
+impl gpui::Global for BrowserPlatform {}
+
 #[wasm_bindgen]
 pub async fn start_workspace(
     path: String,
     architecture: String,
     global_config: String,
     session_path: Option<String>,
+    saved_workspace: Option<String>,
+    saved_drafts: Option<String>,
 ) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     gpui_web::init_logging();
@@ -38,9 +45,28 @@ pub async fn start_workspace(
         architecture,
         &global_config,
         session_path.as_deref(),
+        saved_workspace.as_deref(),
+        saved_drafts.as_deref(),
     )
     .await
     .map_err(|error| JsValue::from_str(&format!("{error:#}")))
+}
+
+#[wasm_bindgen]
+pub fn workspace_is_healthy() -> bool {
+    windows_loopback::is_healthy()
+}
+
+#[wasm_bindgen]
+pub fn workspace_state_revision() -> u32 {
+    sqlez::remote_sql::write_revision()
+}
+
+#[wasm_bindgen]
+pub async fn capture_workspace_state() -> Result<Option<String>, JsValue> {
+    workspace_state::capture()
+        .await
+        .map_err(|error| JsValue::from_str(&format!("{error:#}")))
 }
 
 #[wasm_bindgen]
@@ -55,6 +81,8 @@ async fn launch_workspace(
     architecture: String,
     global_config: &str,
     session_path: Option<&str>,
+    saved_workspace: Option<&str>,
+    saved_drafts: Option<&str>,
 ) -> Result<()> {
     let global_config =
         GlobalConfig::parse(global_config).context("Loading the global Zed configuration")?;
@@ -95,6 +123,27 @@ async fn launch_workspace(
     sqlez::remote_sql::set_sql_endpoint(format!("{origin}{endpoint}sql"));
     sqlez::remote_sql::set_async_sql_client(sql_client);
     db::prepare_web_database().await?;
+    let saved_drafts: Vec<sqlez::remote_sql::BrowserDraft> = saved_drafts
+        .and_then(|drafts| serde_json::from_str(drafts).ok())
+        .unwrap_or_default();
+    let (restore_layout, restored_drafts) =
+        if managed && let Some(saved_workspace) = saved_workspace {
+            match workspace_state::restore(saved_workspace, &saved_drafts).await {
+                Ok(drafts) => (true, drafts),
+                Err(error) => {
+                    log::warn!("Could not restore saved browser workspace: {error:#}");
+                    dispatch_workspace_event("zed-web-state-incompatible");
+                    Default::default()
+                }
+            }
+        } else {
+            Default::default()
+        };
+    let remaining_drafts = saved_drafts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, draft)| (!restored_drafts.contains(&index)).then_some(draft))
+        .collect();
     let app_db = db::AppDatabase::open_in_memory("zed-web").await;
     let session = session::Session::new(
         uuid::Uuid::new_v4().to_string(),
@@ -110,14 +159,24 @@ async fn launch_workspace(
     let http_client = Arc::new(platform.fetch_http_client());
     let proxy_endpoint = format!("{socket_origin}{endpoint}zed-proxy");
     let (startup, ready) = oneshot::channel();
-    Application::with_platform(platform)
+    Application::with_platform(platform.clone())
         .with_assets(global_config.assets.clone())
         .run(move |cx| {
             cx.set_http_client(http_client);
             cx.set_global(app_db);
+            cx.set_global(BrowserPlatform(platform));
             let session = cx.new(|cx| session::AppSession::new(session, cx));
-            let task = initialize(session, &global_config, managed, cx)
-                .map(|state| windows_loopback::open(path, arch, proxy_endpoint, state, cx));
+            let task = initialize(session, &global_config, managed, cx).map(|state| {
+                windows_loopback::open(
+                    path,
+                    arch,
+                    proxy_endpoint,
+                    state,
+                    restore_layout,
+                    remaining_drafts,
+                    cx,
+                )
+            });
             cx.spawn(async move |_cx| {
                 let result = match task {
                     Ok(task) => task.await,
@@ -188,7 +247,7 @@ fn initialize(
     AppState::set_global(state.clone(), cx);
     if managed {
         let mut project = ProjectSettings::get_global(cx).clone();
-        project.session.restore_unsaved_buffers = false;
+        project.session.restore_unsaved_buffers = true;
         project.session.trust_all_worktrees = true;
         ProjectSettings::override_global(project, cx);
     } else {
@@ -228,6 +287,12 @@ fn initialize(
     ])]);
     global_config.load_keymap(cx)?;
     Ok(state)
+}
+
+fn dispatch_workspace_event(name: &str) {
+    if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new(name)) {
+        let _ = window.dispatch_event(&event);
+    }
 }
 
 fn register_pane_toolbars(

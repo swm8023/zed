@@ -49,6 +49,16 @@ const status = document.querySelector("#status");
 let identity;
 let current;
 let busy = false;
+let previousTab;
+let previousProject;
+const tab = crypto.randomUUID();
+try {
+    previousTab = sessionStorage.getItem("zed-tab");
+    previousProject = sessionStorage.getItem("zed-project");
+    sessionStorage.setItem("zed-tab", tab);
+} catch (error) {
+    console.warn("Could not reopen the browser project", error);
+}
 
 async function request(path, options = {}) {
     const response = await fetch(path, { ...options, cache: "no-store" });
@@ -73,6 +83,9 @@ async function listProjects() {
     picker.hidden = false;
     projects.focus();
     show(directory.projects.length ? "" : "No registered projects.");
+    if (!current && [...projects.options].some(option => option.value === previousProject && !option.disabled)) {
+        await open(previousProject);
+    }
 }
 
 function waitForFrame(frame, types, timeout) {
@@ -102,43 +115,53 @@ function close(workspace) {
     }).catch(() => {});
 }
 
-async function open(projectId) {
-    if (busy || !projectId || projectId === current?.projectId) return;
+async function open(projectId, recovering = false) {
+    if (busy || !projectId || (!recovering && projectId === current?.projectId)) return false;
     busy = true;
     projects.disabled = true;
     let candidate;
     try {
-        show("Connecting to the project…");
+        show(recovering ? "Restoring the editor…" : "Connecting to the project…");
         const { sessionId, assets, sessionPath } = await request("/_zed/workspace/", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-WheelMaker-CSRF": identity.csrfToken },
             body: JSON.stringify({ projectId }),
+            signal: AbortSignal.timeout(15000),
         });
         const frame = document.createElement("iframe");
         frame.title = "Zed editor";
         frame.dataset.pending = "";
+        frame.dataset.project = projectId;
+        frame.dataset.tab = tab;
+        if (previousTab) frame.dataset.previousTab = previousTab;
         frame.src = `${assets}index.html?wmSession=${encodeURIComponent(sessionId)}`;
-        const ready = waitForFrame(frame, ["zed-ready", "zed-failed"], 180000);
+        const ready = waitForFrame(frame, ["zed-ready", "zed-failed"], recovering ? 25000 : 180000);
         editor.append(frame);
         candidate = { frame, projectId, sessionPath };
         const result = await ready;
         if (result.type === "zed-failed") throw new Error(result.error);
-        if (current) {
+        if (current && !recovering && !current.interrupted) {
             show("");
             const approved = waitForFrame(current.frame, ["zed-switch-response"], 120000);
             current.frame.contentWindow.postMessage({ type: "zed-prepare-switch" }, location.origin);
             const result = await approved;
-            if (!result.accepted) return;
+            if (!result.accepted) return false;
         }
         close(current);
         current = candidate;
         candidate = null;
+        current.recovery = result.recovery;
+        current.lastAlive = performance.now();
+        try { sessionStorage.setItem("zed-project", projectId); }
+        catch (error) { console.warn("Could not remember the browser project", error); }
         document.body.classList.add("workspace-open");
         delete frame.dataset.pending;
         frame.focus();
         show("");
+        return true;
     } catch (error) {
         show(error.message);
+        return false;
     } finally {
         close(candidate);
         projects.value = current?.projectId || "";
@@ -146,6 +169,40 @@ async function open(projectId) {
         busy = false;
     }
 }
+
+async function recover() {
+    if (document.hidden || busy || !current?.recovery || !current.interrupted) return;
+    const workspace = current;
+    if (workspace.recoveryTimer) return;
+    if (await open(workspace.projectId, true)) return;
+    if (workspace !== current) return;
+    workspace.attempt = (workspace.attempt ?? 0) + 1;
+    workspace.recoveryTimer = setTimeout(() => {
+        workspace.recoveryTimer = null;
+        if (workspace === current) recover();
+    }, Math.min(1000 * 2 ** Math.min(workspace.attempt, 5), 30000));
+}
+
+window.addEventListener("message", event => {
+    if (event.origin !== location.origin || event.source !== current?.frame.contentWindow) return;
+    if (event.data?.type === "zed-alive") current.lastAlive = performance.now();
+    if (event.data?.type === "zed-interrupted") {
+        current.interrupted = true;
+        recover();
+    }
+});
+
+setInterval(() => {
+    if (document.hidden || busy || !current?.recovery) return;
+    if (performance.now() - current.lastAlive > 8000) current.interrupted = true;
+    recover();
+}, 1000);
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && current) {
+        current.lastAlive = performance.now();
+        recover();
+    }
+});
 
 projects.addEventListener("change", () => open(projects.value));
 login.querySelector("form").addEventListener("submit", async event => {

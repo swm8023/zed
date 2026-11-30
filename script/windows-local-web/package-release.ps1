@@ -17,6 +17,7 @@ foreach ($path in @(
     $remoteServer
     (Join-Path $web 'index.html')
     (Join-Path $web 'wheelmaker.html')
+    (Join-Path $web 'workspace_state.js')
     (Join-Path $web 'zed_web_workspace.js')
     (Join-Path $web 'zed_web_workspace_bg.wasm')
     (Join-Path $web 'zed_web_workspace_bg.wasm.br')
