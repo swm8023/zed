@@ -31,6 +31,10 @@ $remoteHelp = & $remoteServer web --help
 if ($LASTEXITCODE -or ($remoteHelp -join "`n") -notmatch '--workspace-root') {
     throw 'The Windows remote-server is missing the managed Web workspace command.'
 }
+$profileHelp = & $remoteServer web-profile --help
+if ($LASTEXITCODE -or ($profileHelp -join "`n") -notmatch 'Usage:.*web-profile') {
+    throw 'The Windows remote-server is missing the Web appearance exporter.'
+}
 
 $release = (New-Item -ItemType Directory -Path (Join-Path $build 'release')).FullName
 $webArchive = Join-Path $release 'zed-web.zip'

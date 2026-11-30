@@ -1,4 +1,5 @@
 mod headless_project;
+mod web_profile;
 
 #[cfg(test)]
 mod remote_editing_tests;
@@ -90,6 +91,8 @@ pub enum Commands {
         #[arg(long)]
         dependency_root: Vec<PathBuf>,
     },
+    /// Export the appearance settings and assets for a browser workspace.
+    WebProfile,
     Version {
         #[arg(long)]
         package: bool,
@@ -124,6 +127,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             workspace_root,
             dependency_root,
         } => execute_web(workspace_root, dependency_root),
+        Commands::WebProfile => web_profile::write(std::io::stdout().lock()),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         Commands::Version { package } => {
