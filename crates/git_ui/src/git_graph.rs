@@ -216,7 +216,7 @@ impl PickerDelegate for CommitTagPickerDelegate {
 }
 
 #[derive(Clone)]
-struct ChangedFileEntry {
+pub(crate) struct ChangedFileEntry {
     status: FileStatus,
     file_name: SharedString,
     dir_path: SharedString,
@@ -224,7 +224,7 @@ struct ChangedFileEntry {
 }
 
 impl ChangedFileEntry {
-    fn from_commit_file(file: &CommitFile, _cx: &App) -> Self {
+    pub(crate) fn from_commit_file(file: &CommitFile) -> Self {
         let file_name: SharedString = file
             .path
             .file_name()
@@ -327,12 +327,37 @@ impl ChangedFileEntry {
     }
 }
 
-enum ChangedFileTreeEntry {
+pub(crate) enum ChangedFileTreeEntry {
     Directory(ChangedFileDirectoryEntry),
     File(ChangedFileTreeStatusEntry),
 }
 
-struct ChangedFileTreeStatusEntry {
+impl ChangedFileTreeEntry {
+    pub(crate) fn render(
+        &self,
+        index: usize,
+        commit_sha: &SharedString,
+        repository: &WeakEntity<Repository>,
+        workspace: &WeakEntity<Workspace>,
+        on_toggle_directory: impl Fn(RepoPath, bool, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        match self {
+            Self::Directory(entry) => entry.render(index, on_toggle_directory, cx),
+            Self::File(entry) => entry.entry.render(
+                index,
+                entry.depth,
+                None,
+                commit_sha.clone(),
+                repository.clone(),
+                workspace.clone(),
+                cx,
+            ),
+        }
+    }
+}
+
+pub(crate) struct ChangedFileTreeStatusEntry {
     entry: ChangedFileEntry,
     depth: usize,
 }
@@ -357,7 +382,7 @@ impl ChangedFilesViewMode {
     }
 }
 
-struct ChangedFileDirectoryEntry {
+pub(crate) struct ChangedFileDirectoryEntry {
     path: RepoPath,
     name: SharedString,
     depth: usize,
@@ -365,7 +390,12 @@ struct ChangedFileDirectoryEntry {
 }
 
 impl ChangedFileDirectoryEntry {
-    fn render(&self, ix: usize, git_graph: WeakEntity<GitGraph>, cx: &App) -> AnyElement {
+    fn render(
+        &self,
+        ix: usize,
+        on_toggle: impl Fn(RepoPath, bool, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
         let path = self.path.clone();
         let expanded = self.expanded;
         let folder_icon = FileIcons::get_folder_icon(expanded, path.as_std_path(), cx)
@@ -398,16 +428,7 @@ impl ChangedFileDirectoryEntry {
                 let name = self.name.clone();
                 move |_, cx| Tooltip::with_meta("Toggle Folder", None, name.clone(), cx)
             })
-            .on_click(move |_, _, cx| {
-                git_graph
-                    .update(cx, |git_graph, cx| {
-                        git_graph
-                            .changed_files_expanded_dirs
-                            .insert(path.clone(), !expanded);
-                        cx.notify();
-                    })
-                    .ok();
-            })
+            .on_click(move |_, _, cx| on_toggle(path.clone(), !expanded, cx))
             .into_any_element()
     }
 }
@@ -420,7 +441,7 @@ struct ChangedFileTreeNode {
     files: Vec<ChangedFileEntry>,
 }
 
-fn build_changed_file_tree_entries(
+pub(crate) fn build_changed_file_tree_entries(
     mut files: Vec<ChangedFileEntry>,
     expanded_dirs: &HashMap<RepoPath, bool>,
 ) -> Vec<ChangedFileTreeEntry> {
@@ -3129,7 +3150,7 @@ impl GitGraph {
                 }
                 files
                     .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                    .map(ChangedFileEntry::from_commit_file)
                     .collect()
             })
             .unwrap_or_default();
@@ -3491,22 +3512,24 @@ impl GitGraph {
                                         range
                                             .map(|ix| {
                                                 if is_tree_view {
-                                                    match &tree_entries[ix] {
-                                                        ChangedFileTreeEntry::Directory(entry) => {
-                                                            entry.render(ix, git_graph.clone(), cx)
-                                                        }
-                                                        ChangedFileTreeEntry::File(entry) => {
-                                                            entry.entry.render(
-                                                                ix,
-                                                                entry.depth,
-                                                                None,
-                                                                commit_sha.clone(),
-                                                                repository.clone(),
-                                                                workspace.clone(),
-                                                                cx,
-                                                            )
-                                                        }
-                                                    }
+                                                    let git_graph = git_graph.clone();
+                                                    tree_entries[ix].render(
+                                                        ix,
+                                                        &commit_sha,
+                                                        &repository,
+                                                        &workspace,
+                                                        move |path, expanded, cx| {
+                                                            git_graph
+                                                                .update(cx, |graph, cx| {
+                                                                    graph
+                                                                        .changed_files_expanded_dirs
+                                                                        .insert(path, expanded);
+                                                                    cx.notify();
+                                                                })
+                                                                .ok();
+                                                        },
+                                                        cx,
+                                                    )
                                                 } else {
                                                     let directory_label = (!flat_entries[ix]
                                                         .dir_path

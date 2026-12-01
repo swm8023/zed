@@ -10,6 +10,7 @@ use crate::commit_context_menu::{
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::CommitView;
+use crate::git_graph::{ChangedFileEntry, ChangedFileTreeEntry, build_changed_file_tree_entries};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::project_diff::{Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
@@ -32,10 +33,9 @@ use futures::channel::oneshot::Canceled;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
-    Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, FetchOptions,
-    GitCommitTemplate, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-    Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
-    get_git_committer,
+    Branch, CommitDetails, CommitOptions, CommitSummary, FetchOptions, GitCommitTemplate,
+    InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
+    ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
 use git::status::{DiffStat, StageStatus};
@@ -50,9 +50,10 @@ use git::{
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, ClickEvent, ClipboardItem,
-    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, MouseButton,
-    MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt,
-    TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, deferred, uniform_list,
+    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy,
+    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
+    deferred, list, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -63,7 +64,7 @@ use project::git_store::GitAccess;
 use project::{
     Fs, Project, ProjectPath,
     git_store::{
-        CommitDataState, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
+        CommitDataState, CommitDiff, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
         diff_buffer_list::{BranchDiffEvent, DiffBase, DiffBufferList},
         pending_op,
     },
@@ -1279,8 +1280,9 @@ pub struct GitPanel {
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
     active_tab: GitPanelTab,
-    commit_history_scroll_handle: UniformListScrollHandle,
+    commit_history_scroll_handle: ListState,
     commit_history: CommitHistory,
+    expanded_history_commit: Option<ExpandedHistoryCommit>,
     focused_history_entry: Option<usize>,
     active_history_sha: Option<Oid>,
     history_keyboard_nav: bool,
@@ -1310,6 +1312,34 @@ struct BulkStaging {
 struct CommitHistoryEntry {
     sha: Oid,
     tag_names: Vec<SharedString>,
+}
+
+struct ExpandedHistoryCommit {
+    index: usize,
+    sha: Oid,
+    files: HistoryCommitFiles,
+    _load_task: Task<()>,
+}
+
+enum HistoryCommitFiles {
+    Loading,
+    Loaded {
+        files: Vec<ChangedFileEntry>,
+        entries: Rc<[ChangedFileTreeEntry]>,
+        expanded_directories: HashMap<RepoPath, bool>,
+    },
+    Unavailable(&'static str),
+}
+
+impl ExpandedHistoryCommit {
+    fn child_rows(&self) -> Range<usize> {
+        let start = self.index + 1;
+        let file_rows = match &self.files {
+            HistoryCommitFiles::Loaded { entries, .. } => entries.len(),
+            _ => 0,
+        };
+        start..start + 1 + file_rows
+    }
 }
 
 impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
@@ -1625,8 +1655,9 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
-                commit_history_scroll_handle: UniformListScrollHandle::new(),
+                commit_history_scroll_handle: ListState::new(0, ListAlignment::Top, px(200.)),
                 commit_history: CommitHistory::Loading,
+                expanded_history_commit: None,
                 focused_history_entry: None,
                 active_history_sha: None,
                 history_keyboard_nav: false,
@@ -7067,8 +7098,7 @@ impl GitPanel {
         };
         self.focused_history_entry = Some(new_index);
         self.history_keyboard_nav = true;
-        self.commit_history_scroll_handle
-            .scroll_to_item(new_index, ScrollStrategy::Top);
+        self.scroll_to_history_entry(new_index);
         cx.notify();
     }
 
@@ -7083,8 +7113,7 @@ impl GitPanel {
         };
         self.focused_history_entry = Some(new_index);
         self.history_keyboard_nav = true;
-        self.commit_history_scroll_handle
-            .scroll_to_item(new_index, ScrollStrategy::Top);
+        self.scroll_to_history_entry(new_index);
         cx.notify();
     }
 
@@ -7106,6 +7135,137 @@ impl GitPanel {
             window,
             cx,
         );
+    }
+
+    fn scroll_to_history_entry(&self, mut index: usize) {
+        if let Some(expanded) = self.expanded_history_commit.as_ref()
+            && index > expanded.index
+        {
+            index += expanded.child_rows().len();
+        }
+        self.commit_history_scroll_handle.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+    }
+
+    fn take_expanded_history_commit(&mut self) -> Option<ExpandedHistoryCommit> {
+        let expanded = self.expanded_history_commit.take()?;
+        self.commit_history_scroll_handle
+            .splice(expanded.child_rows(), 0);
+        Some(expanded)
+    }
+
+    fn insert_expanded_history_commit(&mut self, expanded: ExpandedHistoryCommit) {
+        let rows = expanded.child_rows();
+        self.commit_history_scroll_handle
+            .splice(rows.start..rows.start, rows.len());
+        self.expanded_history_commit = Some(expanded);
+    }
+
+    fn toggle_history_commit(&mut self, index: usize, sha: Oid, cx: &mut Context<Self>) {
+        if self
+            .commit_history_entries()
+            .get(index)
+            .map(|entry| entry.sha)
+            != Some(sha)
+        {
+            return;
+        }
+        self.focused_history_entry = Some(index);
+        self.history_keyboard_nav = false;
+        let was_expanded = self
+            .take_expanded_history_commit()
+            .is_some_and(|expanded| expanded.sha == sha);
+        if !was_expanded && let Some(repository) = self.active_repository.as_ref() {
+            let diff = repository
+                .read(cx)
+                .load_commit_diff(sha.to_string(), false, cx);
+            let load_task = cx.spawn(async move |this, cx| {
+                let diff = diff.await.log_err();
+                this.update(cx, |panel, cx| {
+                    panel.set_history_commit_files(sha, diff, cx)
+                })
+                .ok();
+            });
+            self.insert_expanded_history_commit(ExpandedHistoryCommit {
+                index,
+                sha,
+                files: HistoryCommitFiles::Loading,
+                _load_task: load_task,
+            });
+        }
+        self.commit_history_scroll_handle
+            .scroll_to_reveal_item(index);
+        cx.notify();
+    }
+
+    fn set_history_commit_files(
+        &mut self,
+        sha: Oid,
+        diff: Option<CommitDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(expanded) = self
+            .expanded_history_commit
+            .as_mut()
+            .filter(|entry| entry.sha == sha)
+        else {
+            return;
+        };
+        let old_rows = expanded.child_rows();
+        expanded.files = match diff {
+            Some(diff) if diff.is_shallow_boundary => {
+                HistoryCommitFiles::Unavailable("Changes unavailable in shallow history")
+            }
+            Some(diff) => {
+                let files: Vec<_> = diff
+                    .files
+                    .iter()
+                    .map(ChangedFileEntry::from_commit_file)
+                    .collect();
+                let expanded_directories = HashMap::default();
+                let entries = build_changed_file_tree_entries(files.clone(), &expanded_directories);
+                HistoryCommitFiles::Loaded {
+                    files,
+                    entries: entries.into(),
+                    expanded_directories,
+                }
+            }
+            None => HistoryCommitFiles::Unavailable("Could not load changed files"),
+        };
+        self.commit_history_scroll_handle
+            .splice(old_rows, expanded.child_rows().len());
+        cx.notify();
+    }
+
+    fn toggle_history_directory(
+        &mut self,
+        sha: Oid,
+        path: RepoPath,
+        is_expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(expanded) = self
+            .expanded_history_commit
+            .as_mut()
+            .filter(|entry| entry.sha == sha)
+        else {
+            return;
+        };
+        let old_rows = expanded.child_rows();
+        if let HistoryCommitFiles::Loaded {
+            files,
+            entries,
+            expanded_directories,
+        } = &mut expanded.files
+        {
+            expanded_directories.insert(path, is_expanded);
+            *entries = build_changed_file_tree_entries(files.clone(), expanded_directories).into();
+            self.commit_history_scroll_handle
+                .splice(old_rows, expanded.child_rows().len());
+            cx.notify();
+        }
     }
 
     fn deploy_history_context_menu(
@@ -7262,6 +7422,42 @@ impl GitPanel {
         self.focused_history_entry =
             focused.and_then(|focused| (count > 0).then(|| focused.min(count - 1)));
         if changed {
+            let moved_expansion = self
+                .expanded_history_commit
+                .as_ref()
+                .is_some_and(|expanded| {
+                    self.commit_history_entries()
+                        .get(expanded.index)
+                        .map(|entry| entry.sha)
+                        != Some(expanded.sha)
+                });
+            let relocated = if moved_expansion {
+                self.take_expanded_history_commit()
+            } else {
+                None
+            };
+            let row_count = count
+                + self
+                    .expanded_history_commit
+                    .as_ref()
+                    .map_or(0, |expanded| expanded.child_rows().len());
+            let old_row_count = self.commit_history_scroll_handle.item_count();
+            let common = row_count.min(old_row_count);
+            if old_row_count != row_count
+                && matches!(self.commit_history, CommitHistory::Loaded(_))
+            {
+                self.commit_history_scroll_handle
+                    .splice(common..old_row_count, row_count - common);
+            }
+            if let Some(mut expanded) = relocated
+                && let Some(index) = self
+                    .commit_history_entries()
+                    .iter()
+                    .position(|entry| entry.sha == expanded.sha)
+            {
+                expanded.index = index;
+                self.insert_expanded_history_commit(expanded);
+            }
             cx.notify();
         }
     }
@@ -7303,9 +7499,24 @@ impl GitPanel {
         let active_repository = self.active_repository.as_ref()?;
         let workspace = self.workspace.clone();
         let repo_weak = active_repository.downgrade();
-        let item_count = entries.len();
         let commit_history_scroll_handle = self.commit_history_scroll_handle.clone();
         let remote = self.git_remote(cx);
+        let expanded = self.expanded_history_commit.as_ref().map(|expanded| {
+            let (label, file_rows): (SharedString, Option<Rc<[ChangedFileTreeEntry]>>) =
+                match &expanded.files {
+                    HistoryCommitFiles::Loading => ("Loading changed files…".into(), None),
+                    HistoryCommitFiles::Loaded { files, entries, .. } => {
+                        let label = match files.len() {
+                            0 => "No changed files".into(),
+                            1 => "1 Changed File".into(),
+                            count => format!("{count} Changed Files").into(),
+                        };
+                        (label, Some(entries.clone()))
+                    }
+                    HistoryCommitFiles::Unavailable(message) => ((*message).into(), None),
+                };
+            (expanded.index, expanded.sha, label, file_rows)
+        });
 
         let focused_history_entry = self.focused_history_entry;
         let active_history_sha = self.active_history_sha;
@@ -7332,292 +7543,313 @@ impl GitPanel {
                 .size_full()
                 .overflow_hidden()
                 .child(
-                    uniform_list("commit_history_list", item_count, {
-                        let workspace = workspace;
-                        let repo_weak = repo_weak;
+                    list(commit_history_scroll_handle.clone(), {
                         let git_panel = cx.weak_entity();
-                        move |range, window, cx| {
-                            let date_style = GitPanelSettings::get_global(cx).date_style;
-                            let visible_data: Vec<Option<Arc<CommitData>>> = repo_weak
-                                .update(cx, |repository, cx| {
-                                    entries[range.clone()]
-                                        .iter()
-                                        .map(|entry| {
-                                            match repository.fetch_commit_data(entry.sha, false, cx)
-                                            {
-                                                CommitDataState::Loaded(data) => Some(data.clone()),
-                                                CommitDataState::Loading(_) => None,
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            entries[range.clone()]
-                                .iter()
-                                .zip(visible_data)
-                                .enumerate()
-                                .map(|(ix, (entry, data))| {
-                                    let index = range.start + ix;
-                                    let sha_string = entry.sha.to_string();
-                                    let sha_shared: SharedString = sha_string.clone().into();
-                                    let short_sha: SharedString =
-                                        sha_string[..7.min(sha_string.len())].to_string().into();
-                                    let tag_names = entry.tag_names.clone();
-
-                                    let (subject, author_name, author_email, timestamp): (
-                                        SharedString,
-                                        SharedString,
-                                        Option<SharedString>,
-                                        Option<i64>,
-                                    ) = match &data {
-                                        Some(data) => (
-                                            data.subject.clone(),
-                                            data.author_name.clone(),
-                                            Some(data.author_email.clone()),
-                                            Some(data.commit_timestamp),
-                                        ),
-                                        None => ("Loading…".into(), "".into(), None, None),
-                                    };
-
-                                    let formatted_time: SharedString = timestamp
-                                        .and_then(|ts| {
-                                            time::OffsetDateTime::from_unix_timestamp(ts).ok()
-                                        })
-                                        .map(|dt| {
-                                            crate::git_timestamp::format_git_date(
-                                                dt, date_style, cx,
-                                            )
-                                            .into()
-                                        })
-                                        .unwrap_or_else(|| "".into());
-
-                                    let avatar = CommitAvatar::new(
-                                        &sha_shared,
-                                        author_email,
-                                        remote.as_ref(),
-                                    )
-                                    .size(px(14.))
-                                    .render(window, cx);
-
-                                    let is_unpushed = index < ahead_count;
-                                    let is_focused = focused_history_entry == Some(index);
-                                    let is_active = active_history_sha == Some(entry.sha);
-                                    let is_context_menu_target =
-                                        context_menu_target_index == Some(index);
-                                    let workspace = workspace.clone();
-                                    let repo = repo_weak.clone();
-                                    let sha_for_click = sha_string;
-
-                                    let dot_separator = || {
-                                        Label::new("•")
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted)
-                                            .alpha(0.5)
-                                            .flex_none()
-                                    };
-
-                                    v_flex()
-                                        .id(("commit-history-item", index))
-                                        .cursor_pointer()
-                                        .w_full()
+                        move |row_index, window, cx| {
+                            let mut index = row_index;
+                            if let Some((commit_index, sha, label, file_rows)) = &expanded
+                                && let Some(child_index) = row_index.checked_sub(commit_index + 1)
+                            {
+                                if child_index == 0 {
+                                    return div()
+                                        .px_3()
                                         .py_1()
-                                        .px_2()
-                                        .gap_0p5()
-                                        .border_1()
-                                        .border_color(gpui::transparent_black())
-                                        .when(
-                                            is_focused && is_panel_focused && show_focus_border,
-                                            |this| {
-                                                this.border_color(
-                                                    cx.theme().colors().panel_focused_border,
-                                                )
-                                            },
-                                        )
-                                        .when_else(
-                                            is_active,
-                                            |this| this.bg(cx.theme().colors().element_selected),
-                                            |this| {
-                                                this.hover(|s| {
-                                                    s.bg(cx.theme().colors().element_hover)
-                                                })
-                                                .when(is_context_menu_target, |this| {
-                                                    this.bg(cx.theme().colors().element_hover)
-                                                })
-                                            },
-                                        )
                                         .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .w_full()
-                                                .min_w_0()
-                                                .child(Label::new(subject).truncate())
-                                                .children((!tag_names.is_empty()).then(|| {
-                                                    let hidden_tag_count = tag_names
-                                                        .len()
-                                                        .saturating_sub(MAX_HISTORY_TAG_CHIPS);
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .min_w_0()
-                                                        .children(
-                                                            tag_names
-                                                                .iter()
-                                                                .take(MAX_HISTORY_TAG_CHIPS)
-                                                                .map(|tag_name| {
-                                                                    let tag_name = tag_name.clone();
-                                                                    Chip::new(tag_name.clone())
-                                                                        .truncate()
-                                                                        .when(
-                                                                            !has_context_menu,
-                                                                            |chip| {
-                                                                                chip.tooltip(
-                                                                                    Tooltip::text(
-                                                                                        tag_name,
-                                                                                    ),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                }),
-                                                        )
-                                                        .when(hidden_tag_count > 0, |this| {
-                                                            let hidden_tag_names = tag_names
-                                                                [MAX_HISTORY_TAG_CHIPS..]
-                                                                .join(", ");
-                                                            this.child(
-                                                                Chip::new(format!(
-                                                                    "+{hidden_tag_count}"
-                                                                ))
-                                                                .bg_color(
-                                                                    cx.theme()
-                                                                        .colors()
-                                                                        .element_active
-                                                                        .opacity(0.8),
-                                                                )
-                                                                .when(!has_context_menu, |chip| {
-                                                                    chip.tooltip(Tooltip::text(
-                                                                        hidden_tag_names,
-                                                                    ))
-                                                                }),
-                                                            )
-                                                        })
-                                                }))
-                                                .when(is_unpushed, |this| {
-                                                    this.child(
-                                                        h_flex()
-                                                            .size_4()
-                                                            .flex_none()
-                                                            .justify_center()
-                                                            .rounded_sm()
-                                                            .border_1()
-                                                            .border_color(
-                                                                cx.theme().colors().border,
-                                                            )
-                                                            .bg(cx
-                                                                .theme()
-                                                                .colors()
-                                                                .element_background)
-                                                            .child(
-                                                                Icon::new(IconName::ArrowUp)
-                                                                    .size(IconSize::XSmall),
-                                                            ),
-                                                    )
-                                                }),
+                                            Label::new(label.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
                                         )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .min_w_0()
-                                                .gap_1p5()
-                                                .child(div().flex_none().child(avatar))
-                                                .when(!author_name.is_empty(), |this| {
-                                                    this.child(
-                                                        Label::new(author_name)
-                                                            .size(LabelSize::Small)
-                                                            .color(Color::Muted)
-                                                            .truncate(),
-                                                    )
-                                                    .child(dot_separator())
-                                                })
-                                                .when(!formatted_time.is_empty(), |this| {
-                                                    this.child(
-                                                        Label::new(formatted_time)
-                                                            .size(LabelSize::Small)
-                                                            .color(Color::Muted)
-                                                            .flex_none(),
-                                                    )
-                                                    .child(dot_separator())
-                                                })
-                                                .child(
-                                                    Label::new(short_sha.clone())
-                                                        .size(LabelSize::Small)
-                                                        .color(Color::Muted)
-                                                        .flex_none(),
-                                                ),
-                                        )
-                                        .when(!has_context_menu, |this| {
-                                            this.tooltip(move |_, cx| {
-                                                let description = if is_unpushed {
-                                                    SharedString::from(format!(
-                                                        "Contains Unpushed Changes — {}",
-                                                        short_sha.clone(),
-                                                    ))
-                                                } else {
-                                                    short_sha.clone()
-                                                };
+                                        .into_any_element();
+                                }
 
-                                                Tooltip::with_meta(
-                                                    "View Commit Diff",
-                                                    None,
-                                                    description,
-                                                    cx,
-                                                )
-                                            })
-                                        })
-                                        .on_mouse_down(gpui::MouseButton::Left, {
-                                            let git_panel = git_panel.clone();
-                                            move |_, _, cx| {
+                                let file_rows = file_rows.as_deref().unwrap_or_default();
+                                if let Some(entry) = file_rows.get(child_index - 1) {
+                                    let git_panel = git_panel.clone();
+                                    let sha = *sha;
+                                    return div()
+                                        .pl_4()
+                                        .child(entry.render(
+                                            row_index,
+                                            &sha.to_string().into(),
+                                            &repo_weak,
+                                            &workspace,
+                                            move |path, expanded, cx| {
                                                 git_panel
                                                     .update(cx, |panel, cx| {
-                                                        panel.focused_history_entry = Some(index);
-                                                        panel.history_keyboard_nav = false;
-                                                        cx.notify();
-                                                    })
-                                                    .ok();
-                                            }
-                                        })
-                                        .on_mouse_down(MouseButton::Right, {
-                                            let git_panel = git_panel.clone();
-                                            move |event, window, cx| {
-                                                git_panel
-                                                    .update(cx, |panel, cx| {
-                                                        panel.deploy_history_context_menu(
-                                                            event.position,
-                                                            index,
-                                                            window,
-                                                            cx,
+                                                        panel.toggle_history_directory(
+                                                            sha, path, expanded, cx,
                                                         );
                                                     })
                                                     .ok();
-                                                cx.stop_propagation();
-                                            }
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            CommitView::open(
-                                                sha_for_click.clone(),
-                                                repo.clone(),
-                                                workspace.clone(),
-                                                Default::default(),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .into_any_element()
+                                            },
+                                            cx,
+                                        ))
+                                        .into_any_element();
+                                }
+                                index -= file_rows.len() + 1;
+                            }
+                            let Some(entry) = entries.get(index) else {
+                                return Empty.into_any_element();
+                            };
+                            let date_style = GitPanelSettings::get_global(cx).date_style;
+                            let data = repo_weak
+                                .update(cx, |repository, cx| {
+                                    match repository.fetch_commit_data(entry.sha, false, cx) {
+                                        CommitDataState::Loaded(data) => Some(data.clone()),
+                                        CommitDataState::Loading(_) => None,
+                                    }
                                 })
-                                .collect()
+                                .ok()
+                                .flatten();
+                            {
+                                let sha_string = entry.sha.to_string();
+                                let sha_shared: SharedString = sha_string.clone().into();
+                                let short_sha: SharedString =
+                                    sha_string[..7.min(sha_string.len())].to_string().into();
+                                let tag_names = entry.tag_names.clone();
+
+                                let (subject, author_name, author_email, timestamp): (
+                                    SharedString,
+                                    SharedString,
+                                    Option<SharedString>,
+                                    Option<i64>,
+                                ) = match &data {
+                                    Some(data) => (
+                                        data.subject.clone(),
+                                        data.author_name.clone(),
+                                        Some(data.author_email.clone()),
+                                        Some(data.commit_timestamp),
+                                    ),
+                                    None => ("Loading…".into(), "".into(), None, None),
+                                };
+
+                                let formatted_time: SharedString = timestamp
+                                    .and_then(|ts| {
+                                        time::OffsetDateTime::from_unix_timestamp(ts).ok()
+                                    })
+                                    .map(|dt| {
+                                        crate::git_timestamp::format_git_date(dt, date_style, cx)
+                                            .into()
+                                    })
+                                    .unwrap_or_else(|| "".into());
+
+                                let avatar =
+                                    CommitAvatar::new(&sha_shared, author_email, remote.as_ref())
+                                        .size(px(14.))
+                                        .render(window, cx);
+
+                                let is_unpushed = index < ahead_count;
+                                let is_focused = focused_history_entry == Some(index);
+                                let is_active = active_history_sha == Some(entry.sha);
+                                let is_expanded = expanded
+                                    .as_ref()
+                                    .is_some_and(|(_, sha, _, _)| *sha == entry.sha);
+                                let is_context_menu_target =
+                                    context_menu_target_index == Some(index);
+                                let sha = entry.sha;
+
+                                let dot_separator = || {
+                                    Label::new("•")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .alpha(0.5)
+                                        .flex_none()
+                                };
+
+                                v_flex()
+                                    .id(("commit-history-item", index))
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .py_1()
+                                    .px_2()
+                                    .gap_0p5()
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .when(
+                                        is_focused && is_panel_focused && show_focus_border,
+                                        |this| {
+                                            this.border_color(
+                                                cx.theme().colors().panel_focused_border,
+                                            )
+                                        },
+                                    )
+                                    .when_else(
+                                        is_active || is_expanded,
+                                        |this| this.bg(cx.theme().colors().element_selected),
+                                        |this| {
+                                            this.hover(|s| s.bg(cx.theme().colors().element_hover))
+                                                .when(is_context_menu_target, |this| {
+                                                    this.bg(cx.theme().colors().element_hover)
+                                                })
+                                        },
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(
+                                                Icon::new(if is_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                            )
+                                            .child(Label::new(subject).truncate())
+                                            .children((!tag_names.is_empty()).then(|| {
+                                                let hidden_tag_count = tag_names
+                                                    .len()
+                                                    .saturating_sub(MAX_HISTORY_TAG_CHIPS);
+                                                h_flex()
+                                                    .gap_1()
+                                                    .min_w_0()
+                                                    .children(
+                                                        tag_names
+                                                            .iter()
+                                                            .take(MAX_HISTORY_TAG_CHIPS)
+                                                            .map(|tag_name| {
+                                                                let tag_name = tag_name.clone();
+                                                                Chip::new(tag_name.clone())
+                                                                    .truncate()
+                                                                    .when(
+                                                                        !has_context_menu,
+                                                                        |chip| {
+                                                                            chip.tooltip(
+                                                                                Tooltip::text(
+                                                                                    tag_name,
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                            }),
+                                                    )
+                                                    .when(hidden_tag_count > 0, |this| {
+                                                        let hidden_tag_names = tag_names
+                                                            [MAX_HISTORY_TAG_CHIPS..]
+                                                            .join(", ");
+                                                        this.child(
+                                                            Chip::new(format!(
+                                                                "+{hidden_tag_count}"
+                                                            ))
+                                                            .bg_color(
+                                                                cx.theme()
+                                                                    .colors()
+                                                                    .element_active
+                                                                    .opacity(0.8),
+                                                            )
+                                                            .when(!has_context_menu, |chip| {
+                                                                chip.tooltip(Tooltip::text(
+                                                                    hidden_tag_names,
+                                                                ))
+                                                            }),
+                                                        )
+                                                    })
+                                            }))
+                                            .when(is_unpushed, |this| {
+                                                this.child(
+                                                    h_flex()
+                                                        .size_4()
+                                                        .flex_none()
+                                                        .justify_center()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().colors().border)
+                                                        .bg(cx.theme().colors().element_background)
+                                                        .child(
+                                                            Icon::new(IconName::ArrowUp)
+                                                                .size(IconSize::XSmall),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .child(div().flex_none().child(avatar))
+                                            .when(!author_name.is_empty(), |this| {
+                                                this.child(
+                                                    Label::new(author_name)
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .truncate(),
+                                                )
+                                                .child(dot_separator())
+                                            })
+                                            .when(!formatted_time.is_empty(), |this| {
+                                                this.child(
+                                                    Label::new(formatted_time)
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .flex_none(),
+                                                )
+                                                .child(dot_separator())
+                                            })
+                                            .child(
+                                                Label::new(short_sha.clone())
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted)
+                                                    .flex_none(),
+                                            ),
+                                    )
+                                    .when(!has_context_menu, |this| {
+                                        this.tooltip(move |_, cx| {
+                                            let description = if is_unpushed {
+                                                SharedString::from(format!(
+                                                    "Contains Unpushed Changes — {}",
+                                                    short_sha.clone(),
+                                                ))
+                                            } else {
+                                                short_sha.clone()
+                                            };
+
+                                            Tooltip::with_meta(
+                                                if is_expanded {
+                                                    "Hide Changed Files"
+                                                } else {
+                                                    "Show Changed Files"
+                                                },
+                                                None,
+                                                description,
+                                                cx,
+                                            )
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let git_panel = git_panel.clone();
+                                        move |event, window, cx| {
+                                            git_panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.deploy_history_context_menu(
+                                                        event.position,
+                                                        index,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .on_click({
+                                        let git_panel = git_panel.clone();
+                                        move |_, window, cx| {
+                                            git_panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.focus_handle.focus(window, cx);
+                                                    panel.toggle_history_commit(index, sha, cx);
+                                                })
+                                                .ok();
+                                        }
+                                    })
+                                    .into_any_element()
+                            }
                         }
                     })
-                    .size_full()
-                    .track_scroll(&commit_history_scroll_handle),
+                    .size_full(),
                 )
                 .vertical_scrollbar_for(&commit_history_scroll_handle, window, cx),
         )
@@ -10766,6 +10998,28 @@ mod tests {
     }
 
     impl HistoryPanelTest {
+        fn show_panel(&mut self) {
+            self.workspace
+                .update_in(&mut self.cx, |workspace, window, cx| {
+                    workspace.add_panel(self.panel.clone(), window, cx);
+                    workspace.open_panel::<GitPanel>(window, cx);
+                });
+        }
+
+        fn click_history_row(&mut self, row: usize) {
+            self.cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = self.panel.read_with(&self.cx, |panel, _| {
+                panel
+                    .commit_history_scroll_handle
+                    .bounds_for_item(row)
+                    .unwrap()
+            });
+            self.cx.simulate_click(
+                bounds.center(),
+                gpui::Modifiers::default(),
+            );
+        }
+
         fn history_state(&self) -> (Option<Oid>, Option<usize>) {
             self.panel.read_with(&self.cx, |panel, _| {
                 (panel.active_history_sha, panel.focused_history_entry)
@@ -10789,6 +11043,67 @@ mod tests {
             });
             self.cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    async fn test_history_tab_click_keeps_commit_diff_closed_until_confirmed(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (mut test, [newest_sha, _, _]) = history_panel_with_commits(cx).await;
+        test.show_panel();
+        test.click_history_row(0);
+        assert_eq!(test.history_state(), (None, Some(0)));
+
+        test.cx.dispatch_action(menu::Confirm);
+        test.cx.run_until_parked();
+        assert_eq!(test.history_state(), (Some(newest_sha), Some(0)));
+    }
+
+    #[gpui::test]
+    async fn test_history_tab_expands_one_file_tree_at_a_time(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (mut test, [newest_sha, next_sha, _]) = history_panel_with_commits(cx).await;
+        test.show_panel();
+        test.click_history_row(0);
+        test.panel.update(&mut test.cx, |panel, cx| {
+            panel.set_history_commit_files(
+                newest_sha,
+                Some(CommitDiff {
+                    files: vec![project::git_store::CommitFile {
+                        path: repo_path("src/main.rs"),
+                        old_text: None,
+                        new_text: Some("fn main() {}\n".into()),
+                        is_binary: false,
+                    }],
+                    is_shallow_boundary: false,
+                }),
+                cx,
+            );
+            assert_eq!(panel.commit_history_scroll_handle.item_count(), 6);
+        });
+
+        test.click_history_row(2);
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert_eq!(panel.commit_history_scroll_handle.item_count(), 5);
+        });
+        test.click_history_row(2);
+        test.click_history_row(3);
+        assert_eq!(test.history_state(), (Some(newest_sha), Some(0)));
+
+        test.click_history_row(4);
+        test.panel.update(&mut test.cx, |panel, cx| {
+            panel.set_history_commit_files(newest_sha, None, cx);
+            let expanded = panel.expanded_history_commit.as_ref().unwrap();
+            assert_eq!((expanded.index, expanded.sha), (1, next_sha));
+            assert!(matches!(expanded.files, HistoryCommitFiles::Loaded { .. }));
+            assert_eq!(panel.commit_history_scroll_handle.item_count(), 4);
+        });
+        test.click_history_row(1);
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert!(panel.expanded_history_commit.is_none());
+            assert_eq!(panel.commit_history_scroll_handle.item_count(), 3);
+        });
     }
 
     #[gpui::test]
