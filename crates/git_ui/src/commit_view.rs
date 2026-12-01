@@ -2,8 +2,9 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::HashMap;
 use editor::{
-    Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, RowExt,
-    SelectionEffects, SplittableEditor,
+    Addon, DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer,
+    MultiBuffer, RowExt, SelectionEffects, SplittableEditor,
+    actions::{OpenExcerpts, OpenExcerptsSplit, ToggleFoldAll},
     display_map::{Block, DisplayRow, ToDisplayPoint},
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
@@ -17,12 +18,12 @@ use git::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task, WeakEntity,
-    Window, actions,
+    EventEmitter, FocusHandle, Focusable, Font, InteractiveElement, IntoElement, ParentElement,
+    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    WeakEntity, Window, actions,
 };
 use language::{
-    Buffer, BufferId, Capability, DiskState, File, LanguageRegistry, LineEnding,
+    Buffer, BufferId, Capability, DiskState, File, HighlightedText, LanguageRegistry, LineEnding,
     OffsetRangeExt as _, ReplicaId, Rope, TextBuffer,
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
@@ -89,6 +90,7 @@ pub struct CommitView {
     remote: Option<GitRemote>,
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
+    single_file_collapsed: bool,
     reveal_file: Option<RepoPath>,
     _load_diff_task: Task<Result<()>>,
 }
@@ -320,7 +322,11 @@ impl CommitView {
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            let mut multibuffer = if file_filter.is_some() {
+                MultiBuffer::without_headers(Capability::ReadOnly)
+            } else {
+                MultiBuffer::new(Capability::ReadOnly)
+            };
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -462,6 +468,7 @@ impl CommitView {
             remote,
             is_shallow_boundary,
             file_filter,
+            single_file_collapsed: false,
             reveal_file,
             _load_diff_task: load_diff_task,
         }
@@ -802,6 +809,31 @@ impl CommitView {
 
     fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.multibuffer.read(cx).snapshot(cx).total_changed_lines()
+    }
+
+    fn can_open_single_file(&self, cx: &App) -> bool {
+        self.multibuffer
+            .read(cx)
+            .all_buffers()
+            .iter()
+            .any(|buffer| buffer.read(cx).file().is_some_and(|file| file.can_open()))
+    }
+
+    fn open_single_file(&self, split: bool, window: &mut Window, cx: &mut App) {
+        let editor = self.editor.read(cx).rhs_editor().clone();
+        editor.update(cx, |editor, cx| {
+            if split {
+                editor.open_excerpts_in_split(&OpenExcerptsSplit, window, cx);
+            } else {
+                editor.open_excerpts(&OpenExcerpts, window, cx);
+            }
+        });
+    }
+
+    fn toggle_single_file(&mut self, _: &ToggleFoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.single_file_collapsed = !self.single_file_collapsed;
+        cx.notify();
     }
 
     fn open_file_at_head(
@@ -1382,7 +1414,7 @@ impl Item for CommitView {
     ) -> Option<gpui::AnyEntity> {
         if type_id == TypeId::of::<Self>() {
             Some(self_handle.clone().into())
-        } else if type_id == TypeId::of::<SplittableEditor>() {
+        } else if type_id == TypeId::of::<SplittableEditor>() && self.file_filter.is_none() {
             Some(self.editor.clone().into())
         } else if type_id == TypeId::of::<Editor>() {
             Some(self.editor.read(cx).rhs_editor().clone().into())
@@ -1393,6 +1425,30 @@ impl Item for CommitView {
 
     fn as_searchable(&self, _: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
         Some(Box::new(self.editor.clone()))
+    }
+
+    fn breadcrumb_location(&self, _: &App) -> ToolbarItemLocation {
+        if self.file_filter.is_some() {
+            ToolbarItemLocation::PrimaryLeftCompact
+        } else {
+            ToolbarItemLocation::Hidden
+        }
+    }
+
+    fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
+        let path = self.file_filter.as_ref()?;
+        let font = theme_settings::ThemeSettings::get_global(cx)
+            .buffer_font
+            .clone();
+        Some((
+            path.components()
+                .map(|component| HighlightedText {
+                    text: component.to_owned().into(),
+                    highlights: Vec::new(),
+                })
+                .collect(),
+            Some(font),
+        ))
     }
 
     fn for_each_project_item(
@@ -1519,6 +1575,7 @@ impl Item for CommitView {
                 remote: self.remote.clone(),
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
+                single_file_collapsed: self.single_file_collapsed,
                 reveal_file: self.reveal_file.clone(),
                 _load_diff_task: Task::ready(Ok(())),
             }
@@ -1535,9 +1592,18 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .when(self.file_filter.is_some(), |this| {
+                this.capture_action(cx.listener(Self::toggle_single_file))
+            })
+            .when(self.file_filter.is_none(), |this| {
+                this.child(self.render_header(window, cx))
+            })
+            .when(self.single_file_collapsed, |this| {
+                this.track_focus(&self.focus_handle(cx))
+            })
             .when(
-                !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
+                !self.single_file_collapsed
+                    && !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
             )
             .when(self.is_shallow_boundary, |this| {
@@ -1548,11 +1614,15 @@ impl Render for CommitView {
 
 pub struct CommitViewToolbar {
     commit_view: Option<WeakEntity<CommitView>>,
+    _single_file_observers: Option<[Subscription; 3]>,
 }
 
 impl CommitViewToolbar {
     pub fn new() -> Self {
-        Self { commit_view: None }
+        Self {
+            commit_view: None,
+            _single_file_observers: None,
+        }
     }
 }
 
@@ -1566,6 +1636,7 @@ impl Render for CommitViewToolbar {
 
         let commit_view_ref = commit_view.read(cx);
         let is_stash = commit_view_ref.stash.is_some();
+        let single_file = commit_view_ref.file_filter.is_some();
 
         let (additions, deletions) = commit_view_ref.calculate_changed_lines(cx);
 
@@ -1586,6 +1657,7 @@ impl Render for CommitViewToolbar {
         });
 
         let sha_for_graph = commit_sha.to_string();
+        let commit_view_for_search = commit_view.downgrade();
 
         h_flex()
             .gap_1()
@@ -1601,6 +1673,28 @@ impl Render for CommitViewToolbar {
                         .child(Divider::vertical()),
                 )
             })
+            .when(single_file, |this| {
+                let (fold_icon, fold_tooltip) = if commit_view_ref.single_file_collapsed {
+                    (IconName::ChevronUpDown, "Expand Diff")
+                } else {
+                    (IconName::ChevronDownUp, "Collapse Diff")
+                };
+                let commit_view = commit_view.downgrade();
+                this.child(
+                    IconButton::new("commit-toggle-file", fold_icon)
+                        .icon_size(IconSize::Small)
+                        .tooltip(move |_, cx| Tooltip::for_action(fold_tooltip, &ToggleFoldAll, cx))
+                        .on_click(move |_, window, cx| {
+                            commit_view
+                                .update(cx, |view, cx| {
+                                    view.toggle_single_file(&ToggleFoldAll, window, cx);
+                                })
+                                .ok();
+                        }),
+                )
+                .child(DiffStyleControls::new(commit_view_ref.editor.clone()))
+                .child(Divider::vertical())
+            })
             .child(
                 IconButton::new("buffer-search", IconName::MagnifyingGlass)
                     .icon_size(IconSize::Small)
@@ -1611,7 +1705,15 @@ impl Render for CommitViewToolbar {
                             cx,
                         )
                     })
-                    .on_click(|_, window, cx| {
+                    .on_click(move |_, window, cx| {
+                        if let Some(view) = commit_view_for_search.upgrade()
+                            && view.read(cx).single_file_collapsed
+                        {
+                            view.update(cx, |view, cx| {
+                                view.single_file_collapsed = false;
+                                cx.notify();
+                            });
+                        }
                         window.dispatch_action(
                             Box::new(zed_actions::buffer_search::Deploy::find()),
                             cx,
@@ -1641,6 +1743,24 @@ impl Render for CommitViewToolbar {
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
             })
+            .when(
+                single_file && commit_view_ref.can_open_single_file(cx),
+                |this| {
+                    let commit_view = commit_view.downgrade();
+                    this.child(Divider::vertical()).child(
+                        Button::new("commit-open-file", "Open File")
+                            .style(ButtonStyle::OutlinedCustom(
+                                cx.theme().colors().border.opacity(0.6),
+                            ))
+                            .on_click(move |event, window, cx| {
+                                let split = event.modifiers().secondary(cx);
+                                commit_view
+                                    .update(cx, |view, cx| view.open_single_file(split, window, cx))
+                                    .ok();
+                            }),
+                    )
+                },
+            )
     }
 }
 
@@ -1651,7 +1771,18 @@ impl ToolbarItemView for CommitViewToolbar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
+        self._single_file_observers = None;
         if let Some(entity) = active_pane_item.and_then(|i| i.act_as::<CommitView>(cx)) {
+            let view = entity.read(cx);
+            if view.file_filter.is_some() {
+                let editor = view.editor.clone();
+                let multibuffer = view.multibuffer.clone();
+                self._single_file_observers = Some([
+                    cx.observe(&entity, |_, _, cx| cx.notify()),
+                    cx.observe(&editor, |_, _, cx| cx.notify()),
+                    cx.observe(&multibuffer, |_, _, cx| cx.notify()),
+                ]);
+            }
             self.commit_view = Some(entity.downgrade());
             return ToolbarItemLocation::PrimaryRight;
         }
@@ -1729,13 +1860,15 @@ mod tests {
         };
         let commit_diff = CommitDiff {
             files: ["a.txt", "b.txt"]
+                .into_iter()
                 .map(|path| CommitFile {
                     path: RepoPath::new(path).expect("valid repository path"),
                     old_text: Some(format!("{path} old\n")),
                     new_text: Some(format!("{path} new\n")),
                     is_binary: false,
                 })
-                .into(),
+                .filter(|file| file_filter.as_ref().is_none_or(|path| &file.path == path))
+                .collect(),
             is_shallow_boundary: false,
         };
         let commit_view = workspace.update_in(cx, |workspace, window, cx| {
@@ -1787,6 +1920,8 @@ mod tests {
         commit_view.read_with(cx, |commit_view, cx| {
             assert!(!commit_view.message_expanded);
             assert_eq!(folded_files(commit_view, cx), 0);
+            assert!(commit_view.multibuffer.read(cx).snapshot(cx).show_headers());
+            assert!(commit_view.breadcrumbs(cx).is_none());
         });
     }
 
@@ -1836,6 +1971,23 @@ mod tests {
 
         commit_view.read_with(cx, |commit_view, cx| {
             assert_eq!(folded_files(commit_view, cx), 0);
+            assert!(!commit_view.multibuffer.read(cx).snapshot(cx).show_headers());
+            let (breadcrumbs, _) = commit_view.breadcrumbs(cx).expect("file breadcrumbs");
+            assert_eq!(breadcrumbs[0].text.as_ref(), "a.txt");
+        });
+
+        let workspace = commit_view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
+        commit_view.update_in(cx, |view, window, cx| {
+            view.open_single_file(false, window, cx)
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("historic file editor");
+            let editor = editor.read(cx);
+            assert_eq!(editor.text(cx), "a.txt new\n");
         });
     }
 

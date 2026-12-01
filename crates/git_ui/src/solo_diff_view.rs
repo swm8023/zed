@@ -45,6 +45,7 @@ pub struct SoloDiffView {
     diff: Entity<buffer_diff::BufferDiff>,
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
+    reusable_changes_tab: bool,
     showing_full_file: bool,
     _settings_subscription: Subscription,
 }
@@ -57,19 +58,42 @@ impl SoloDiffView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
+        Self::open(entry, repository, workspace, false, window, cx)
+    }
+
+    pub(crate) fn open_or_replace_changes_diff(
+        entry: GitStatusEntry,
+        repository: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::open(entry, repository, workspace, true, window, cx)
+    }
+
+    fn open(
+        entry: GitStatusEntry,
+        repository: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        reuse_changes_tab: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
         let Some(workspace_entity) = workspace.upgrade() else {
             return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
         };
 
-        let existing = workspace_entity
-            .read(cx)
-            .items_of_type::<SoloDiffView>(cx)
-            .find(|item| item.read(cx).matches(&repository, &entry.repo_path, cx));
+        let existing = workspace_entity.update(cx, |workspace, cx| {
+            Self::focus_existing_diff(
+                workspace,
+                &repository,
+                &entry.repo_path,
+                reuse_changes_tab,
+                window,
+                cx,
+            )
+        });
         if let Some(existing) = existing {
-            workspace_entity.update(cx, |workspace, cx| {
-                workspace.activate_item(&existing, true, true, window, cx);
-            });
-            existing.focus_handle(cx).focus(window, cx);
             return Task::ready(Ok(existing));
         }
 
@@ -98,6 +122,37 @@ impl SoloDiffView {
                 .await?;
 
             workspace_entity.update_in(cx, |workspace, window, cx| {
+                if let Some(existing) = Self::focus_existing_diff(
+                    workspace,
+                    &repository,
+                    &repo_path,
+                    reuse_changes_tab,
+                    window,
+                    cx,
+                ) {
+                    return existing;
+                }
+
+                let replacement_index = if reuse_changes_tab {
+                    let repository_id = repository.read(cx).id;
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        let previous = pane.items_of_type::<Self>().find(|view| {
+                            let view = view.read(cx);
+                            view.reusable_changes_tab && view.repository_id == repository_id
+                        })?;
+                        let index = pane.index_for_item(&previous)?;
+                        if index < pane.pinned_count() || previous.read(cx).is_dirty(cx) {
+                            previous.update(cx, |view, _| view.reusable_changes_tab = false);
+                            return None;
+                        }
+
+                        pane.remove_item(previous.item_id(), false, false, window, cx);
+                        Some(index)
+                    })
+                } else {
+                    None
+                };
+
                 let workspace_handle = cx.entity();
                 let view = cx.new(|cx| {
                     Self::new(
@@ -107,15 +162,41 @@ impl SoloDiffView {
                         buffer,
                         diff,
                         workspace_handle,
+                        reuse_changes_tab,
                         window,
                         cx,
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                workspace.add_item_to_active_pane(
+                    Box::new(view.clone()),
+                    replacement_index,
+                    true,
+                    window,
+                    cx,
+                );
                 view
             })
         })
+    }
+
+    fn focus_existing_diff(
+        workspace: &mut Workspace,
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        reuse_changes_tab: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        let existing = workspace
+            .items_of_type::<Self>(cx)
+            .find(|item| item.read(cx).matches(repository, repo_path, cx))?;
+        if !reuse_changes_tab {
+            existing.update(cx, |view, _| view.reusable_changes_tab = false);
+        }
+        workspace.activate_item(&existing, true, true, window, cx);
+        existing.focus_handle(cx).focus(window, cx);
+        Some(existing)
     }
 
     fn new(
@@ -125,6 +206,7 @@ impl SoloDiffView {
         buffer: Entity<Buffer>,
         diff: Entity<buffer_diff::BufferDiff>,
         workspace: Entity<Workspace>,
+        reusable_changes_tab: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -180,6 +262,7 @@ impl SoloDiffView {
             diff,
             editor,
             workspace: workspace.downgrade(),
+            reusable_changes_tab,
             showing_full_file,
             _settings_subscription: settings_subscription,
         }
@@ -488,41 +571,51 @@ impl Item for SoloDiffView {
     }
 
     fn breadcrumb_location(&self, _: &App) -> ToolbarItemLocation {
-        ToolbarItemLocation::PrimaryLeft
+        ToolbarItemLocation::PrimaryLeftCompact
     }
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<gpui::Font>)> {
-        let text: SharedString = self
-            .repo_path
-            .as_ref()
-            .display(PathStyle::local())
-            .into_owned()
-            .into();
-
-        // When the git panel is set to convey status via label color rather
-        // than an icon, tint the whole path like multibuffer headers do.
-        let mut highlights = Vec::new();
-        if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor
-            && let Some(status) = self
-                .repository
-                .read(cx)
-                .status_for_path(&self.repo_path)
-                .map(|entry| entry.status)
-        {
-            highlights.push((
-                0..text.len(),
-                HighlightStyle::color(file_status_label_color(Some(status)).color(cx)),
-            ));
-        }
+        let path_highlight =
+            if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor {
+                self.repository
+                    .read(cx)
+                    .status_for_path(&self.repo_path)
+                    .map(|entry| {
+                        HighlightStyle::color(file_status_label_color(Some(entry.status)).color(cx))
+                    })
+            } else {
+                None
+            };
 
         Some((
-            vec![HighlightedText { text, highlights }],
+            self.repo_path
+                .components()
+                .map(|component| HighlightedText {
+                    text: component.to_owned().into(),
+                    highlights: path_highlight
+                        .map(|highlight| (0..component.len(), highlight))
+                        .into_iter()
+                        .collect(),
+                })
+                .collect(),
             Some(
                 theme_settings::ThemeSettings::get_global(cx)
                     .buffer_font
                     .clone(),
             ),
         ))
+    }
+
+    fn breadcrumb_prefix(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor {
+            return None;
+        }
+        let entry = self.repository.read(cx).status_for_path(&self.repo_path)?;
+        Some(git_status_icon(entry.status).into_any_element())
     }
 
     fn added_to_workspace(
@@ -536,6 +629,10 @@ impl Item for SoloDiffView {
                 editor.added_to_workspace(workspace, window, cx)
             })
         });
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.buffer.read(cx).is_dirty()
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -559,17 +656,17 @@ impl Render for SoloDiffView {
     }
 }
 
-pub struct SoloDiffStyleToolbar {
-    solo_diff: Option<WeakEntity<SoloDiffView>>,
-}
-
 pub struct SoloDiffGitToolbar {
     solo_diff: Option<WeakEntity<SoloDiffView>>,
+    _editor_subscription: Option<Subscription>,
 }
 
-impl SoloDiffStyleToolbar {
+impl SoloDiffGitToolbar {
     pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
+        Self {
+            solo_diff: None,
+            _editor_subscription: None,
+        }
     }
 
     fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
@@ -581,86 +678,23 @@ impl SoloDiffStyleToolbar {
             solo_diff.update(cx, |solo_diff, cx| {
                 solo_diff.set_showing_full_file(!solo_diff.showing_full_file, cx);
             });
+            cx.notify();
         }
     }
-}
 
-impl EventEmitter<ToolbarItemEvent> for SoloDiffStyleToolbar {}
-
-impl ToolbarItemView for SoloDiffStyleToolbar {
-    fn set_active_pane_item(
-        &mut self,
-        active_pane_item: Option<&dyn ItemHandle>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> ToolbarItemLocation {
-        self.solo_diff = active_pane_item
-            .and_then(|item| item.act_as::<SoloDiffView>(cx))
-            .map(|entity| entity.downgrade());
-        if self.solo_diff.is_some() {
-            ToolbarItemLocation::PrimaryLeft
-        } else {
-            ToolbarItemLocation::Hidden
-        }
-    }
-}
-
-impl Render for SoloDiffStyleToolbar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(solo_diff) = self.solo_diff() else {
-            return Empty.into_any_element();
+    fn open_file(&self, path: ProjectPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self
+            .solo_diff()
+            .and_then(|solo_diff| solo_diff.read(cx).workspace.upgrade())
+        else {
+            return;
         };
-
-        let (editor_entity, showing_full_file, status) = {
-            let solo_diff = solo_diff.read(cx);
-            (
-                solo_diff.editor.clone(),
-                solo_diff.showing_full_file,
-                solo_diff
-                    .repository
-                    .read(cx)
-                    .status_for_path(&solo_diff.repo_path)
-                    .map(|entry| entry.status),
-            )
-        };
-
-        let show_status_icon =
-            GitPanelSettings::get_global(cx).status_style != StatusStyle::LabelColor;
-
-        let (expand_icon, expand_tooltip) = if showing_full_file {
-            (IconName::ChevronDownUp, "Show Changes Only")
-        } else {
-            (IconName::ChevronUpDown, "Show Full File")
-        };
-
-        h_flex()
-            .pl_0p5()
-            .gap_1()
-            .child(
-                IconButton::new("solo-diff-toggle-excerpts", expand_icon)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(expand_tooltip))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_showing_full_file(cx);
-                    })),
-            )
-            .child(DiffStyleControls::new(editor_entity))
-            .child(Divider::vertical().mr_1())
-            .when_some(
-                show_status_icon.then_some(status).flatten(),
-                |this, status| this.child(git_status_icon(status)),
-            )
-            .into_any_element()
-    }
-}
-
-impl SoloDiffGitToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
-    }
-
-    fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
-        self.solo_diff.as_ref()?.upgrade()
+        let workspace_handle = workspace.downgrade();
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .open_path(path, None, true, window, cx)
+                .detach_and_notify_err(workspace_handle, window, cx);
+        });
     }
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -697,9 +731,12 @@ impl ToolbarItemView for SoloDiffGitToolbar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        self.solo_diff = active_pane_item
-            .and_then(|item| item.act_as::<SoloDiffView>(cx))
-            .map(|entity| entity.downgrade());
+        let solo_diff = active_pane_item.and_then(|item| item.act_as::<SoloDiffView>(cx));
+        self._editor_subscription = solo_diff
+            .as_ref()
+            .map(|solo_diff| solo_diff.read(cx).editor.clone())
+            .map(|editor| cx.observe(&editor, |_, _, cx| cx.notify()));
+        self.solo_diff = solo_diff.map(|entity| entity.downgrade());
         if self.solo_diff.is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
@@ -762,7 +799,7 @@ mod tests {
 impl Render for SoloDiffGitToolbar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(solo_diff) = self.solo_diff() else {
-            return gpui::Empty.into_any_element();
+            return Empty.into_any_element();
         };
 
         let focus_handle = solo_diff.focus_handle(cx);
@@ -773,13 +810,26 @@ impl Render for SoloDiffGitToolbar {
             .read(cx)
             .status_for_path(&solo_diff.repo_path);
         let diff_stat = status_entry.and_then(|entry| entry.diff_stat);
+        let (expand_icon, expand_tooltip) = if solo_diff.showing_full_file {
+            (IconName::ChevronDownUp, "Show Changes Only")
+        } else {
+            (IconName::ChevronUpDown, "Show Full File")
+        };
+        let editor = solo_diff.editor.clone();
+        let project_path = solo_diff
+            .buffer
+            .read(cx)
+            .file()
+            .filter(|file| file.disk_state().exists())
+            .and_then(|_| {
+                solo_diff
+                    .repository
+                    .read(cx)
+                    .repo_path_to_project_path(&solo_diff.repo_path, cx)
+            });
 
         h_flex()
-            .my_neg_1()
-            .py_1()
-            .gap_1p5()
-            .flex_wrap()
-            .justify_between()
+            .gap_1()
             .children(diff_stat.map(|stat| {
                 DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
             }))
@@ -901,6 +951,45 @@ impl Render for SoloDiffGitToolbar {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.dispatch_action(&Commit, window, cx);
+                    })),
+            )
+            .child(Divider::vertical())
+            .child(
+                IconButton::new("solo-diff-toggle-excerpts", expand_icon)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text(expand_tooltip))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_showing_full_file(cx))),
+            )
+            .child(DiffStyleControls::new(editor))
+            .child(Divider::vertical())
+            .child(
+                IconButton::new("buffer-search", IconName::MagnifyingGlass)
+                    .icon_size(IconSize::Small)
+                    .tooltip(|_, cx| {
+                        Tooltip::for_action(
+                            "Buffer Search",
+                            &zed_actions::buffer_search::Deploy::find(),
+                            cx,
+                        )
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(zed_actions::buffer_search::Deploy::find()),
+                            cx,
+                        );
+                    }),
+            )
+            .child(Divider::vertical())
+            .child(
+                Button::new("open-file", "Open File")
+                    .style(ButtonStyle::OutlinedCustom(
+                        cx.theme().colors().border.opacity(0.6),
+                    ))
+                    .disabled(project_path.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(path) = project_path.clone() {
+                            this.open_file(path, window, cx);
+                        }
                     })),
             )
             .into_any_element()

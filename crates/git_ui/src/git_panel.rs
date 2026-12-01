@@ -99,7 +99,7 @@ use workspace::SERIALIZATION_THROTTLE_TIME;
 use workspace::{
     DraggedSelection, Item, ModalView, SelectedEntry, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
-    notifications::{DetachAndPromptErr, NotificationId, NotifyTaskExt},
+    notifications::{DetachAndPromptErr, NotificationId, NotifyResultExt, NotifyTaskExt},
 };
 use zed_actions::{
     DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize,
@@ -1269,6 +1269,7 @@ pub struct GitPanel {
     tracked_staged_count: usize,
     section_file_counts: HashMap<Section, usize>,
     update_visible_entries_task: Task<()>,
+    changes_file_diff_task: Option<Task<()>>,
     reopen_commit_buffer_task: Task<()>,
     pub(crate) workspace: WeakEntity<Workspace>,
     context_menu: Option<GitPanelContextMenu>,
@@ -1645,6 +1646,7 @@ impl GitPanel {
                 tracked_staged_count: 0,
                 section_file_counts: HashMap::default(),
                 update_visible_entries_task: Task::ready(()),
+                changes_file_diff_task: None,
                 reopen_commit_buffer_task: Task::ready(()),
                 show_placeholders: false,
                 commit_template: None,
@@ -2792,6 +2794,7 @@ impl GitPanel {
     }
 
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes_file_diff_task = None;
         if self.active_tab == GitPanelTab::History {
             self.open_selected_history_commit(window, cx);
             return;
@@ -2869,6 +2872,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.changes_file_diff_task = None;
         // A file diff shows uncommitted changes, so branch rows open the
         // branch diff instead.
         if self.is_branch_mode() {
@@ -2997,6 +3001,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.changes_file_diff_task = None;
         let entry_primary_click_action =
             GitPanelSettings::get_global(cx).entry_primary_click_action;
         let action = match (entry_primary_click_action, secondary) {
@@ -3013,12 +3018,41 @@ impl GitPanel {
                 self.focus_handle.focus(window, cx);
             }
             GitPanelClickBehavior::FileDiff => {
-                self.open_solo_diff(&Default::default(), window, cx);
+                self.open_selected_changes_file_diff(window, cx);
             }
             GitPanelClickBehavior::ViewFile => {
                 self.view_file(&Default::default(), window, cx);
             }
         }
+    }
+
+    fn open_selected_changes_file_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_branch_mode() {
+            self.open_diff(&menu::Confirm, window, cx);
+            return;
+        }
+        let Some(entry) = self
+            .selected_entry
+            .and_then(|index| self.entries.get(index))
+            .and_then(GitListEntry::status_entry)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let task = SoloDiffView::open_or_replace_changes_diff(
+            entry,
+            repository,
+            workspace.clone(),
+            window,
+            cx,
+        );
+        self.changes_file_diff_task = Some(window.spawn(cx, async move |mut cx| {
+            task.await.notify_workspace_async_err(workspace, &mut cx);
+        }));
     }
 
     fn revert_selected(
@@ -5170,6 +5204,7 @@ impl GitPanel {
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
             self.clear_marks();
+            self.changes_file_diff_task = None;
             self.set_skip_hooks_enabled(false, cx);
             if self.amend_pending {
                 // Leaving a repository with a pending amend: undo it so the amend
@@ -7321,6 +7356,7 @@ impl GitPanel {
         if self.active_tab == tab {
             return;
         }
+        self.changes_file_diff_task = None;
         self.active_tab = tab;
         self.activation_focus_handle(cx).focus(window, cx);
         match tab {
@@ -10301,6 +10337,86 @@ mod tests {
         await_git_panel_entries(&panel, &mut cx).await;
 
         (fs, project, workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_changes_click_reuses_clean_diff_and_preserves_unsaved_diff(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" }),
+            &[
+                ("a.txt", StatusCode::Modified),
+                ("b.txt", StatusCode::Modified),
+                ("c.txt", StatusCode::Modified),
+            ],
+        )
+        .await;
+
+        let click = |path: &str, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                let index = entry_index_for_repo_path(panel, &repo_path(path))
+                    .expect("changed file should be visible");
+                panel.clear_marks_and_select(index, cx);
+                panel.open_selected_entry_on_click(false, window, cx);
+            });
+        };
+        let active_diff = |path: &str, expected_tabs, cx: &VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.items_of_type::<SoloDiffView>(cx).count(),
+                    expected_tabs
+                );
+                assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
+                assert!(workspace.active_item_as::<SoloDiffView>(cx).is_some());
+                let buffer = workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<Editor>(cx))
+                    .and_then(|editor| editor.read(cx).active_buffer(cx))
+                    .expect("active diff should expose its file buffer");
+                assert_eq!(
+                    buffer
+                        .read(cx)
+                        .file()
+                        .and_then(|file| file.path().file_name()),
+                    Some(path)
+                );
+                buffer
+            })
+        };
+
+        click("a.txt", &mut cx);
+        cx.run_until_parked();
+        active_diff("a.txt", 1, &cx);
+
+        click("c.txt", &mut cx);
+        click("b.txt", &mut cx);
+        cx.run_until_parked();
+        let edited_buffer = active_diff("b.txt", 1, &cx);
+        let edited_tab = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_item_as::<SoloDiffView>(cx)
+            })
+            .expect("b.txt should be open");
+        edited_buffer.update(&mut cx, |buffer, cx| buffer.set_text("unsaved b\n", cx));
+
+        click("a.txt", &mut cx);
+        cx.run_until_parked();
+        active_diff("a.txt", 2, &cx);
+        click("c.txt", &mut cx);
+        cx.run_until_parked();
+        active_diff("c.txt", 2, &cx);
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .items_of_type::<SoloDiffView>(cx)
+                    .any(|item| item == edited_tab)
+            );
+            assert!(edited_buffer.read(cx).is_dirty());
+            assert_eq!(edited_buffer.read(cx).text(), "unsaved b\n");
+        });
     }
 
     #[gpui::test]

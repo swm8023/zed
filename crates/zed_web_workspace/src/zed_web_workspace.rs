@@ -334,6 +334,10 @@ fn initialize_pane_toolbar(
             toolbar.add_item(quick_actions, window, cx);
             toolbar.add_item(project_search, window, cx);
             toolbar.add_item(diagnostic_controls, window, cx);
+            let solo_diff_toolbar = cx.new(git_ui::solo_diff_view::SoloDiffGitToolbar::new);
+            toolbar.add_item(solo_diff_toolbar, window, cx);
+            let commit_view_toolbar = cx.new(|_| git_ui::commit_view::CommitViewToolbar::new());
+            toolbar.add_item(commit_view_toolbar, window, cx);
         });
     });
 }
