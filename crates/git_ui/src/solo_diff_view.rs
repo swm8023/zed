@@ -1,4 +1,4 @@
-use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon};
+use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings};
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
@@ -7,6 +7,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
 };
+use file_icons::FileIcons;
 use git::{
     Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
     repository::RepoPath, status::StageStatus,
@@ -611,11 +612,10 @@ impl Item for SoloDiffView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor {
-            return None;
-        }
-        let entry = self.repository.read(cx).status_for_path(&self.repo_path)?;
-        Some(git_status_icon(entry.status).into_any_element())
+        let icon = FileIcons::get_icon(self.repo_path.as_std_path(), cx)
+            .map(Icon::from_path)
+            .unwrap_or_else(|| Icon::new(IconName::File));
+        Some(icon.into_any_element())
     }
 
     fn added_to_workspace(
@@ -981,10 +981,9 @@ impl Render for SoloDiffGitToolbar {
             )
             .child(Divider::vertical())
             .child(
-                Button::new("open-file", "Open File")
-                    .style(ButtonStyle::OutlinedCustom(
-                        cx.theme().colors().border.opacity(0.6),
-                    ))
+                IconButton::new("open-file", IconName::ArrowUpRight)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Open File"))
                     .disabled(project_path.is_none())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(path) = project_path.clone() {

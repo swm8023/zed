@@ -9,6 +9,7 @@ use editor::{
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
 };
+use file_icons::FileIcons;
 use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
@@ -1368,6 +1369,9 @@ impl Item for CommitView {
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
+        if let Some(file_name) = self.file_filter.as_ref().and_then(|path| path.file_name()) {
+            return format!("{short_sha} — {file_name}").into();
+        }
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }
@@ -1449,6 +1453,14 @@ impl Item for CommitView {
                 .collect(),
             Some(font),
         ))
+    }
+
+    fn breadcrumb_prefix(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.file_filter.as_ref()?;
+        let icon = FileIcons::get_icon(path.as_std_path(), cx)
+            .map(Icon::from_path)
+            .unwrap_or_else(|| Icon::new(IconName::File));
+        Some(icon.into_any_element())
     }
 
     fn for_each_project_item(
@@ -1748,10 +1760,9 @@ impl Render for CommitViewToolbar {
                 |this| {
                     let commit_view = commit_view.downgrade();
                     this.child(Divider::vertical()).child(
-                        Button::new("commit-open-file", "Open File")
-                            .style(ButtonStyle::OutlinedCustom(
-                                cx.theme().colors().border.opacity(0.6),
-                            ))
+                        IconButton::new("commit-open-file", IconName::ArrowUpRight)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Open File at This Commit"))
                             .on_click(move |event, window, cx| {
                                 let split = event.modifiers().secondary(cx);
                                 commit_view
@@ -1922,6 +1933,10 @@ mod tests {
             assert_eq!(folded_files(commit_view, cx), 0);
             assert!(commit_view.multibuffer.read(cx).snapshot(cx).show_headers());
             assert!(commit_view.breadcrumbs(cx).is_none());
+            assert_eq!(
+                commit_view.tab_content_text(0, cx).as_ref(),
+                "0123456 — Subject"
+            );
         });
     }
 
@@ -1974,6 +1989,10 @@ mod tests {
             assert!(!commit_view.multibuffer.read(cx).snapshot(cx).show_headers());
             let (breadcrumbs, _) = commit_view.breadcrumbs(cx).expect("file breadcrumbs");
             assert_eq!(breadcrumbs[0].text.as_ref(), "a.txt");
+            assert_eq!(
+                commit_view.tab_content_text(0, cx).as_ref(),
+                "0123456 — a.txt"
+            );
         });
 
         let workspace = commit_view.read_with(cx, |view, _| view.workspace.upgrade().unwrap());
