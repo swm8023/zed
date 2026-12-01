@@ -822,6 +822,9 @@ mod tests {
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                    let git_panel = settings.git_panel.get_or_insert_default();
+                    git_panel.group_by = Some(settings::GitPanelGroupBy::Status);
+                    git_panel.tree_view = Some(false);
                 });
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);

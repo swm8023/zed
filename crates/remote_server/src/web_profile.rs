@@ -12,37 +12,41 @@ const MAX_PROFILE_ASSETS: usize = 24 << 20;
 const MAX_CONFIG_FILE: usize = 1 << 20;
 const MAX_CATALOG_FILE: usize = 8 << 20;
 
+const WEB_SETTINGS_WITH_DEFAULTS: &[&str] = &[
+    "ui_font_size",
+    "buffer_font_family",
+    "buffer_font_size",
+    "base_keymap",
+    "gutter",
+    "inlay_hints",
+    "show_whitespaces",
+    "project_panel",
+    "git_panel",
+    "tabs",
+];
+
 const WEB_SETTINGS: &[&str] = &[
     "theme",
     "icon_theme",
     "theme_overrides",
     "experimental.theme_overrides",
     "ui_font_family",
-    "ui_font_size",
     "ui_font_weight",
     "ui_font_features",
     "ui_font_fallbacks",
-    "buffer_font_family",
-    "buffer_font_size",
     "buffer_font_weight",
     "buffer_font_features",
     "buffer_font_fallbacks",
     "buffer_line_height",
-    "base_keymap",
     "relative_line_numbers",
-    "gutter",
     "current_line_highlight",
-    "project_panel",
     "outline_panel",
-    "git_panel",
     "tab_bar",
     "toolbar",
     "scrollbar",
-    "inlay_hints",
     "tab_size",
     "hard_tabs",
     "soft_wrap",
-    "show_whitespaces",
     "cursor_shape",
 ];
 
@@ -61,7 +65,19 @@ fn profile(config_dir: &Path, installed_dir: &Path) -> Result<Value> {
         .and_then(|directory| directory.read_text(Path::new("settings.json"), MAX_CONFIG_FILE))
         .and_then(|raw| settings::parse_json_with_comments(&raw).ok())
         .unwrap_or_default();
-    preferences.retain(|key, _| WEB_SETTINGS.contains(&key.as_str()));
+    preferences.retain(|key, _| {
+        WEB_SETTINGS.contains(&key.as_str()) || WEB_SETTINGS_WITH_DEFAULTS.contains(&key.as_str())
+    });
+    let defaults: Map<String, Value> =
+        settings::parse_json_with_comments(&settings::default_settings())?;
+    for (key, mut value) in defaults {
+        if WEB_SETTINGS_WITH_DEFAULTS.contains(&key.as_str()) {
+            if let Some(user_value) = preferences.remove(&key) {
+                util::merge_non_null_json_value_into(user_value, &mut value);
+            }
+            preferences.insert(key, value);
+        }
+    }
     // Formatters can run project tools on the Hub. Browser saves are explicit.
     preferences.insert("format_on_save".into(), json!("off"));
 
@@ -360,12 +376,13 @@ mod tests {
         fs::write(extension.join("private.svg"), "<svg/>")?;
 
         let profile = profile(&config, &installed)?;
-        let preferences = profile["settings"].as_str().context("missing settings")?;
+        let preferences: Value =
+            serde_json::from_str(profile["settings"].as_str().context("missing settings")?)?;
         assert_eq!(profile["keymap"], json!("[]"));
-        assert_eq!(
-            serde_json::from_str::<Value>(preferences)?,
-            json!({"theme":"VSCode Dark Modern","icon_theme":"VSCode Icons for Zed (Dark)","format_on_save":"off"})
-        );
+        assert_eq!(preferences["theme"], "VSCode Dark Modern");
+        assert_eq!(preferences["icon_theme"], "VSCode Icons for Zed (Dark)");
+        assert_eq!(preferences["format_on_save"], "off");
+        assert!(preferences.get("unrelated").is_none());
         let assets = profile["assets"].as_object().context("missing assets")?;
         assert_eq!(assets.len(), 3);
         assert_eq!(
@@ -386,6 +403,61 @@ mod tests {
             icons["themes"][0]["file_icons"]["file"]["path"],
             json!("icons/extensions/vscode/file.svg")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exports_shared_defaults_with_partial_user_overrides() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let config_dir = temporary.path().join("config");
+        let installed_dir = temporary.path().join("installed");
+
+        let preferences = profile(&config_dir, &installed_dir)?;
+        let preferences: Value = serde_json::from_str(
+            preferences["settings"]
+                .as_str()
+                .context("missing settings")?,
+        )?;
+        assert_eq!(preferences["ui_font_size"], 16);
+        assert_eq!(preferences["buffer_font_family"], "Cascadia Code");
+        assert_eq!(preferences["buffer_font_size"], 14);
+        assert_eq!(preferences["base_keymap"], "VSCode");
+        assert_eq!(preferences["show_whitespaces"], "all");
+        assert_eq!(preferences["gutter"]["breakpoints"], true);
+        assert_eq!(preferences["gutter"]["runnables"], true);
+        assert_eq!(preferences["inlay_hints"]["enabled"], false);
+        assert_eq!(preferences["project_panel"]["dock"], "left");
+        assert_eq!(preferences["project_panel"]["hide_hidden"], true);
+        assert_eq!(preferences["git_panel"]["group_by"], "none");
+        assert_eq!(preferences["git_panel"]["tree_view"], true);
+        assert_eq!(preferences["tabs"]["file_icons"], true);
+        assert_eq!(preferences["tabs"]["git_status"], true);
+        assert_eq!(preferences["tabs"]["show_close_button"], "always");
+        assert!(preferences.get("theme").is_none());
+
+        fs::create_dir(&config_dir)?;
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{
+                "buffer_font_size": 18,
+                "project_panel": {"dock": "right"},
+                "tabs": {"file_icons": false, "git_status": null},
+                "terminal": {"env": {"LOCAL_SETTING": "desktop"}},
+            }"#,
+        )?;
+        let preferences = profile(&config_dir, &installed_dir)?;
+        let preferences: Value = serde_json::from_str(
+            preferences["settings"]
+                .as_str()
+                .context("missing settings")?,
+        )?;
+        assert_eq!(preferences["buffer_font_size"], 18);
+        assert_eq!(preferences["project_panel"]["dock"], "right");
+        assert_eq!(preferences["project_panel"]["hide_hidden"], true);
+        assert_eq!(preferences["tabs"]["file_icons"], false);
+        assert_eq!(preferences["tabs"]["git_status"], true);
+        assert_eq!(preferences["tabs"]["show_close_button"], "always");
+        assert!(preferences.get("terminal").is_none());
         Ok(())
     }
 }
