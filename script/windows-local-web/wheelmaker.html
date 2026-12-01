@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="wheelmaker-zed-auth" content="registry-session">
 <title>Zed Web</title>
 <style>
 :root { color-scheme: dark; font: 14px system-ui, sans-serif; background: #222; color: #ddd; }
@@ -16,11 +17,7 @@ iframe[data-pending] { opacity: 0; pointer-events: none; }
 .workspace-open #picker { top: 3px; right: 8px; left: auto; transform: none; width: auto; max-width: calc(100vw - 16px); display: flex; align-items: center; gap: 8px; padding: 3px 6px; border: 0; border-radius: 5px; }
 .workspace-open #picker h1 { display: none; }
 .workspace-open #picker label { display: inline; }
-#login { position: fixed; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(320px, 80vw); padding: 20px; background: #252526; border: 1px solid #444; border-radius: 8px; }
-#login form { display: grid; gap: 12px; }
-input, select, button { font: inherit; }
-input, select { padding: 4px 6px; border: 1px solid #606060; border-radius: 4px; background: #303030; color: inherit; }
-button { padding: 4px 8px; border: 1px solid #7e91af; border-radius: 4px; background: #345477; color: #fff; }
+select { font: inherit; padding: 4px 6px; border: 1px solid #606060; border-radius: 4px; background: #303030; color: inherit; }
 #status { position: fixed; z-index: 4; bottom: 8px; right: 8px; max-width: min(420px, 90vw); margin: 0; padding: 7px; background: #252526; border: 1px solid #444; border-radius: 5px; }
 [hidden] { display: none !important; }
 </style>
@@ -32,20 +29,13 @@ button { padding: 4px 8px; border: 1px solid #7e91af; border-radius: 4px; backgr
 <label for="projects">WheelMaker</label>
 <select id="projects" aria-label="WheelMaker project"></select>
 </section>
-<main id="login" hidden>
-<form>
-<label for="password">WheelMaker Registry password</label>
-<input id="password" type="password" autocomplete="current-password" required autofocus>
-<button type="submit">Sign in</button>
-</form>
-</main>
 <p id="status" role="status" hidden></p>
 <script type="module">
 const editor = document.querySelector("#editor");
 const picker = document.querySelector("#picker");
 const projects = document.querySelector("#projects");
-const login = document.querySelector("#login");
 const status = document.querySelector("#status");
+const sessionStatusURL = "/ws?auth=status";
 let identity;
 let current;
 let busy = false;
@@ -62,6 +52,10 @@ try {
 
 async function request(path, options = {}) {
     const response = await fetch(path, { ...options, cache: "no-store" });
+    if (response.status === 401 && path !== sessionStatusURL) {
+        const session = await request(sessionStatusURL);
+        if (!session.authenticated) location.reload();
+    }
     if (!response.ok) throw new Error((await response.text()).trim() || `Request failed (${response.status})`);
     return response.status === 204 ? undefined : response.json();
 }
@@ -79,7 +73,6 @@ async function listProjects() {
         option.disabled = !project.online;
         projects.add(option);
     }
-    login.hidden = true;
     picker.hidden = false;
     projects.focus();
     show(directory.projects.length ? "" : "No registered projects.");
@@ -205,48 +198,14 @@ document.addEventListener("visibilitychange", () => {
 });
 
 projects.addEventListener("change", () => open(projects.value));
-login.querySelector("form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const password = login.querySelector("input");
-    const token = password.value;
-    password.value = "";
-    try {
-        identity = await request("/_zed/auth/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token, deviceName: "Zed Web" }),
-        });
-        await listProjects();
-    } catch (error) {
-        show(error.message);
-        password.focus();
-    }
-});
 window.addEventListener("pagehide", event => {
     if (!event.persisted) close(current);
 });
 
 try {
-    const { login: registryLogin } = await request("/_zed/site");
-    const fragment = location.hash.slice(1);
-    if (fragment) history.replaceState(null, "", location.pathname);
-    const code = new URLSearchParams(fragment).get("code");
-    if (code) {
-        try {
-            identity = await request("/_zed/auth/exchange", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ code }),
-            });
-        } catch {
-            login.hidden = false;
-        }
-    } else {
-        identity = await request("/_zed/auth/status");
-        if (!identity.authenticated && fragment !== "login") location.replace(registryLogin);
-    }
-    if (identity?.authenticated) await listProjects();
-    else login.hidden = false;
+    identity = await request(sessionStatusURL);
+    if (identity.authenticated) await listProjects();
+    else location.reload();
 } catch (error) {
     show(error.message);
 }

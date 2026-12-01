@@ -73,7 +73,7 @@ async def observe(page, origin, session, profile, gpu_timeout):
         if not cookie["success"]:
             raise RuntimeError("Could not set the loopback profiling cookie")
         await call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
-        await call("Page.navigate", url=origin)
+        await call("Page.navigate", url=f"{origin}/zed/")
         async with asyncio.timeout(20):
             while not await evaluate("!!document.querySelector('#projects option[value=example]')"):
                 await asyncio.sleep(0.1)
@@ -141,8 +141,6 @@ def managed_site(app, web):
     version = (web / "bundle.version").read_text(encoding="ascii").strip()
     assets = f"/web/{version}/"
     sites = {
-        "/_zed/site": {"login": "/"},
-        "/_zed/auth/status": {"authenticated": True, "csrfToken": "local"},
         "/_zed/projects": {"projects": [
             {"projectId": "example", "name": "Example", "hubId": "local", "online": True},
         ]},
@@ -151,8 +149,10 @@ def managed_site(app, web):
 
     async def route(scope, receive, send):
         path = scope.get("path", "")
-        if path == "/":
+        if path == "/zed/":
             return await FileResponse(web / "wheelmaker.html", headers=SECURITY_HEADERS)(scope, receive, send)
+        if path == "/ws" and scope.get("query_string") == b"auth=status":
+            return await JSONResponse({"authenticated": True, "csrfToken": "local"}, headers=SECURITY_HEADERS)(scope, receive, send)
         if path in sites:
             return await JSONResponse(sites[path], headers=SECURITY_HEADERS)(scope, receive, send)
         if path.startswith(prefix):
