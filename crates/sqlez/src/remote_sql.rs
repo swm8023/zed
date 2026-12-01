@@ -72,15 +72,16 @@ fn endpoint() -> &'static str {
 }
 
 #[cfg(target_family = "wasm")]
-fn request_with_client_id(body: &Value) -> Value {
-    let mut body = body.clone();
-    let client_id = SQL_CLIENT_ID
-        .get_or_init(|| uuid::Uuid::new_v4().to_string())
-        .clone();
+fn request_with_client_id(mut body: Value) -> Value {
     if let Some(params) = body.get_mut("params").and_then(Value::as_object_mut) {
-        params.insert("client_id".into(), client_id.into());
+        params.insert("client_id".into(), client_id().into());
     }
     body
+}
+
+#[cfg(target_family = "wasm")]
+fn client_id() -> &'static str {
+    SQL_CLIENT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,20 +301,11 @@ pub async fn prefetch_query(sql: &str, params: &[SqlParam]) -> Result<()> {
 #[cfg(target_family = "wasm")]
 pub async fn prefetch_query_result(sql: &str, params: &[SqlParam]) -> Result<SqlQueryResult> {
     let params_json: Vec<Value> = params.iter().map(SqlParam::to_json).collect();
-    let client = ASYNC_SQL_CLIENT
-        .get()
-        .context("asynchronous SQL client is not initialized")?;
-    let request = request_with_client_id(&json!({
-        "params": {
-            "sql": sql,
-            "params": params_json,
-        }
-    }));
-    let rpc_params = request
-        .get("params")
-        .cloned()
-        .context("build asynchronous SQL parameters")?;
-    let value: Value = client.call("Sql::query", &rpc_params).await?;
+    let value = async_call(
+        "Sql::query",
+        request_params(json!({"sql": sql, "params": params_json})),
+    )
+    .await?;
     let result = parse_query_result(value)?;
     read_cache_put(sql, &params_json, &result);
     Ok(result)
@@ -326,15 +318,7 @@ pub async fn execute_async(sql: &str, params: &[SqlParam]) -> Result<SqlQueryRes
     let params_json: Vec<Value> = params.iter().map(SqlParam::to_json).collect();
     let value = async_call(
         "Sql::query",
-        request_with_client_id(&json!({
-            "params": {
-                "sql": sql,
-                "params": params_json,
-            }
-        }))
-        .get("params")
-        .cloned()
-        .context("build asynchronous SQL parameters")?,
+        request_params(json!({"sql": sql, "params": params_json})),
     )
     .await?;
     let result = parse_query_result(value)?;
@@ -354,7 +338,7 @@ pub async fn execute_async(sql: &str, params: &[SqlParam]) -> Result<SqlQueryRes
 #[cfg(target_family = "wasm")]
 pub fn execute_keepalive(sql: &str, params: &[SqlParam]) -> Result<()> {
     let params_json: Vec<Value> = params.iter().map(SqlParam::to_json).collect();
-    let body = request_with_client_id(&json!({
+    let body = request_with_client_id(json!({
         "method": "Sql::query",
         "params": {
             "sql": sql,
@@ -378,20 +362,22 @@ pub fn execute_keepalive(sql: &str, params: &[SqlParam]) -> Result<()> {
 /// trip for every generated SQLite ID.
 #[cfg(target_family = "wasm")]
 pub async fn execute_batch_async(queries: Vec<SqlBatchQuery>) -> Result<()> {
-    async_call(
-        "Sql::batch",
-        request_with_client_id(&json!({
-            "params": {
-                "queries": queries,
-            }
-        }))
-        .get("params")
-        .cloned()
-        .context("build asynchronous SQL batch parameters")?,
-    )
-    .await?;
+    async_call("Sql::batch", request_params(json!({"queries": queries}))).await?;
     WRITE_REVISION.fetch_add(1, Ordering::Relaxed);
     read_cache_clear();
+    for query in &queries {
+        if touches_common_store(&query.sql) {
+            let params = query
+                .params
+                .iter()
+                .map(|param| match param {
+                    SqlBatchParam::Value(value) => value.to_json(),
+                    SqlBatchParam::LastRowId { .. } => Value::Null,
+                })
+                .collect::<Vec<_>>();
+            read_cache::apply_common_write(&query.sql, &params);
+        }
+    }
     Ok(())
 }
 
@@ -672,11 +658,9 @@ pub async fn reset_database_async() -> Result<()> {
 }
 
 #[cfg(target_family = "wasm")]
-fn request_params(params: Value) -> Value {
-    request_with_client_id(&json!({ "params": params }))
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| json!({}))
+fn request_params(mut params: Value) -> Value {
+    params["client_id"] = client_id().into();
+    params
 }
 
 fn parse_query_result(value: Value) -> Result<SqlQueryResult> {
@@ -745,8 +729,8 @@ extern "C" {
 fn http_sql(body: &Value) -> Result<Value> {
     use web_sys::XmlHttpRequest;
 
-    let payload =
-        serde_json::to_string(&request_with_client_id(body)).context("serialize sql request")?;
+    let payload = serde_json::to_string(&request_with_client_id(body.clone()))
+        .context("serialize sql request")?;
     let xhr = XmlHttpRequest::new().map_err(|e| anyhow!("XmlHttpRequest: {e:?}"))?;
     // Synchronous request so sqlez's sync Connection/Statement API can block
     // until the server SQLite round-trip completes.

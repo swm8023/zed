@@ -1504,6 +1504,27 @@ impl SerializableItem for Editor {
 
         let snapshot = buffer.read(cx).snapshot();
 
+        #[cfg(target_family = "wasm")]
+        let restored_view = self.persist_restored_view.clone().and_then(|pending| {
+            if !pending.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let display = self.display_snapshot(cx);
+            let anchor = self.scroll_manager.native_anchor(&display, cx);
+            let scroll = (
+                anchor.top_row(display.buffer_snapshot()),
+                anchor.offset.x,
+                anchor.offset.y,
+            );
+            let selections = self
+                .selections
+                .all::<MultiBufferOffset>(&display)
+                .into_iter()
+                .map(|selection| (selection.start.0, selection.end.0))
+                .collect();
+            Some((pending, scroll, selections))
+        });
+
         let db = EditorDb::global(cx);
         Some(cx.background_spawn(async move {
             let (contents, language) = if serialize_dirty_buffers && is_dirty {
@@ -1544,6 +1565,14 @@ impl SerializableItem for Editor {
                 });
             }
             log::debug!("Serializing editor {item_id:?} in workspace {workspace_id:?}");
+            #[cfg(target_family = "wasm")]
+            if let Some((pending, scroll, selections)) = restored_view {
+                db.save_restored_editor(item_id, workspace_id, editor, scroll, selections)
+                    .await
+                    .context("failed to save restored editor state")?;
+                pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
             db.save_serialized_editor(item_id, workspace_id, editor)
                 .await
                 .context("failed to save serialized editor")

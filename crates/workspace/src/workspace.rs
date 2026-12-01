@@ -2726,18 +2726,19 @@ impl Workspace {
             return;
         };
 
-        let kvp = db::kvp::KeyValueStore::global(cx);
-        let panel_key = panel_key.to_string();
-        cx.background_spawn(async move {
-            let scope = kvp.scoped(dock::PANEL_SIZE_STATE_KEY);
-            scope
-                .write(
-                    format!("{workspace_id}:{panel_key}"),
-                    serde_json::to_string(&size_state)?,
-                )
-                .await
-        })
-        .detach_and_log_err(cx);
+        let key = format!("{workspace_id}:{panel_key}");
+        #[cfg(target_family = "wasm")]
+        dock::queue_panel_size_write(key, size_state, cx);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let kvp = db::kvp::KeyValueStore::global(cx);
+            cx.background_spawn(async move {
+                kvp.scoped(dock::PANEL_SIZE_STATE_KEY)
+                    .write(key, serde_json::to_string(&size_state)?)
+                    .await
+            })
+            .detach_and_log_err(cx);
+        }
     }
 
     pub fn set_panel_size_state<T: Panel>(
@@ -7327,6 +7328,7 @@ impl Workspace {
         let database_id = self.database_id;
         let has_paths = !self.root_paths(cx).is_empty();
         let db = WorkspaceDb::global(cx);
+        #[cfg(not(target_family = "wasm"))]
         let kvp = db::kvp::KeyValueStore::global(cx);
         let native_window_state = if database_id.is_some() {
             window.native_window_state()
@@ -7334,6 +7336,19 @@ impl Workspace {
             None
         };
 
+        #[cfg(target_family = "wasm")]
+        return cx.background_executor().spawn(async move {
+            db.save_window_bounds_web(
+                database_id,
+                window_bounds,
+                display_uuid,
+                native_window_state,
+                !has_paths,
+            )
+            .await
+            .log_err();
+        });
+        #[cfg(not(target_family = "wasm"))]
         cx.background_executor().spawn(async move {
             if !has_paths {
                 persistence::write_default_window_bounds(&kvp, window_bounds, display_uuid)
@@ -9570,7 +9585,6 @@ impl Render for Workspace {
                                                     );
                                                 }
                                             };
-                                            workspace.serialize_workspace(window, cx);
                                         }
                                     },
                                 ))
@@ -11075,6 +11089,9 @@ fn deserialize_remote_project(
             .get_or_create_remote_connection(connection_options)
             .await?;
 
+        #[cfg(target_family = "wasm")]
+        db.prefetch_workspace_for_roots(&paths, Some(remote_connection_id))
+            .await?;
         let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
         let workspace_id = if let Some(workspace_id) =
@@ -11808,6 +11825,9 @@ pub fn remote_workspace_position_from_db(
             .get_or_create_remote_connection(connection_options)
             .await
             .context("fetching serialized ssh project")?;
+        #[cfg(target_family = "wasm")]
+        db.prefetch_workspace_for_roots(&paths, Some(remote_connection_id))
+            .await?;
         let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
         let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {

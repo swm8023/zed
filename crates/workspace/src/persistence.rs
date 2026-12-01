@@ -93,6 +93,23 @@ fn workspace_for_roots_query() -> &'static str {
     )
 }
 
+fn navigation_history_query() -> &'static str {
+    sql!(
+        SELECT path
+        FROM recent_navigation_history
+        WHERE workspace_id = ?
+        ORDER BY position
+    )
+}
+
+fn remote_connection_query() -> &'static str {
+    sql!(
+        SELECT kind, host, port, user, distro
+        FROM remote_connections
+        WHERE id = ?
+    )
+}
+
 fn pane_group_query() -> &'static str {
     sql!(
         SELECT group_id, axis, pane_id, active, pinned_count, flexes
@@ -346,6 +363,11 @@ impl Column for SerializedWindowBounds {
 }
 
 const DEFAULT_WINDOW_BOUNDS_KEY: &str = "default_window_bounds";
+const UPDATE_WINDOW_OPEN_STATUS: &str = sql! {
+    UPDATE workspaces SET window_state = ?2, window_x = ?3, window_y = ?4,
+        window_width = ?5, window_height = ?6, display = ?7, native_window_state = ?8
+    WHERE workspace_id = ?1
+};
 
 pub fn read_default_window_bounds(kvp: &KeyValueStore) -> Option<(Uuid, WindowBounds)> {
     let json_str = kvp
@@ -714,6 +736,73 @@ impl sqlez::bindable::Bind for SerializedPixels {
 }
 
 pub struct WorkspaceDb(ThreadSafeConnection);
+
+struct RemoteConnectionFields<'a> {
+    kind: RemoteConnectionKind,
+    host: Option<Cow<'a, str>>,
+    port: Option<u16>,
+    user: Option<Cow<'a, str>>,
+    distro: Option<&'a str>,
+}
+
+impl<'a> From<&'a RemoteConnectionOptions> for RemoteConnectionFields<'a> {
+    fn from(options: &'a RemoteConnectionOptions) -> Self {
+        match options {
+            RemoteConnectionOptions::Ssh(options) => Self {
+                kind: RemoteConnectionKind::Ssh,
+                host: Some(options.host.to_cow()),
+                port: options.port,
+                user: options.username.as_deref().map(Cow::Borrowed),
+                distro: None,
+            },
+            RemoteConnectionOptions::Wsl(options) => Self {
+                kind: RemoteConnectionKind::Wsl,
+                host: None,
+                port: None,
+                user: options.user.as_deref().map(Cow::Borrowed),
+                distro: Some(&options.distro_name),
+            },
+            #[cfg(any(test, feature = "test-support"))]
+            RemoteConnectionOptions::Mock(options) => Self {
+                kind: RemoteConnectionKind::Ssh,
+                host: Some(format!("mock-{}", options.id).into()),
+                port: None,
+                user: Some(format!("mock-user-{}", options.id).into()),
+                distro: None,
+            },
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl RemoteConnectionFields<'_> {
+    const LOOKUP: &'static str = "SELECT id FROM remote_connections
+        WHERE kind IS ?1 AND host IS ?2 AND port IS ?3 AND user IS ?4 AND distro IS ?5 LIMIT 1";
+
+    fn insert_if_missing() -> String {
+        format!(
+            "INSERT INTO remote_connections(kind, host, port, user, distro)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS ({})",
+            Self::LOOKUP
+        )
+    }
+
+    fn into_params(self) -> Vec<sqlez::remote_sql::SqlParam> {
+        use sqlez::remote_sql::SqlParam;
+
+        vec![
+            SqlParam::text(self.kind.serialize()),
+            self.host.map(SqlParam::text).unwrap_or_else(SqlParam::null),
+            self.port
+                .map(|port| SqlParam::int(i64::from(port)))
+                .unwrap_or_else(SqlParam::null),
+            self.user.map(SqlParam::text).unwrap_or_else(SqlParam::null),
+            self.distro
+                .map(SqlParam::text)
+                .unwrap_or_else(SqlParam::null),
+        ]
+    }
+}
 
 impl Domain for WorkspaceDb {
     const NAME: &str = stringify!(WorkspaceDb);
@@ -1371,24 +1460,28 @@ impl WorkspaceDb {
         })
     }
 
-    /// Prefetch all local workspace metadata over the asynchronous RPC
+    /// Prefetch workspace metadata over the asynchronous RPC
     /// transport. `workspace_for_roots` and item deserializers can then use
     /// their existing synchronous sqlez APIs without blocking the WASM UI.
     #[cfg(target_family = "wasm")]
     pub(crate) async fn prefetch_workspace_for_roots<P: AsRef<Path>>(
         &self,
         worktree_roots: &[P],
+        remote_connection_id: Option<RemoteConnectionId>,
     ) -> Result<()> {
         use sqlez::remote_sql::{SqlParam, prefetch_query, prefetch_query_result};
 
         let root_paths = PathList::new(worktree_roots);
-        if root_paths.is_empty() {
+        if root_paths.is_empty() && remote_connection_id.is_none() {
             return Ok(());
         }
 
+        let connection_param = remote_connection_id
+            .map(|id| SqlParam::int(id.0 as i64))
+            .unwrap_or_else(SqlParam::null);
         let params = [
             SqlParam::text(root_paths.serialize().paths),
-            SqlParam::null(),
+            connection_param.clone(),
         ];
         let workspace = prefetch_query_result(workspace_for_roots_query(), &params).await?;
         let Some(workspace_id) = workspace
@@ -1403,14 +1496,22 @@ impl WorkspaceDb {
         let workspace_id_param = SqlParam::int(workspace_id);
         let bookmarks_params = [workspace_id_param.clone()];
         let breakpoints_params = [workspace_id_param.clone()];
-        let user_toolchains_params = [SqlParam::null(), workspace_id_param.clone()];
+        let user_toolchains_params = [connection_param.clone(), workspace_id_param.clone()];
         let toolchains_params = [workspace_id_param];
+        let connection = async {
+            if remote_connection_id.is_some() {
+                prefetch_query(remote_connection_query(), &[connection_param]).await?;
+            }
+            anyhow::Ok(())
+        };
         futures::try_join!(
+            connection,
             prefetch_workspace_pane_tree(workspace_id),
             prefetch_query(bookmarks_query(), &bookmarks_params),
             prefetch_query(breakpoints_query(), &breakpoints_params),
             prefetch_query(user_toolchains_query(), &user_toolchains_params),
             prefetch_query(toolchains_query(), &toolchains_params),
+            prefetch_query(navigation_history_query(), &bookmarks_params),
         )?;
         Ok(())
     }
@@ -1521,16 +1622,11 @@ impl WorkspaceDb {
     }
 
     fn recent_navigation_history(&self, workspace_id: WorkspaceId) -> Vec<PathBuf> {
-        self.select_bound(sql!(
-            SELECT path
-            FROM recent_navigation_history
-            WHERE workspace_id = ?
-            ORDER BY position
-        ))
-        .and_then(|mut statement| statement(workspace_id))
-        .context("Loading recent navigation history")
-        .log_err()
-        .unwrap_or_default()
+        self.select_bound(navigation_history_query())
+            .and_then(|mut statement| statement(workspace_id))
+            .context("Loading recent navigation history")
+            .log_err()
+            .unwrap_or_default()
     }
 
     fn bookmarks(&self, workspace_id: WorkspaceId) -> BTreeMap<Arc<Path>, Vec<SerializedBookmark>> {
@@ -1674,13 +1770,13 @@ impl WorkspaceDb {
         ret
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
-        #[cfg(target_family = "wasm")]
-        if matches!(workspace.location, SerializedWorkspaceLocation::Local) {
-            self.save_workspace_web(workspace).await.log_err();
-            return;
-        }
+        self.save_workspace_web(workspace).await.log_err();
+    }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         log::debug!("Saving workspace at location: {:?}", workspace.location);
@@ -1998,6 +2094,25 @@ impl WorkspaceDb {
                 vec![SqlParam::int(workspace_id)],
             ),
         ];
+        let (connection_lookup, connection_params) = match &workspace.location {
+            SerializedWorkspaceLocation::Local => ("SELECT NULL", Vec::new()),
+            SerializedWorkspaceLocation::Remote(options) => {
+                let params = RemoteConnectionFields::from(options).into_params();
+                queries.push(SqlBatchQuery::new(
+                    RemoteConnectionFields::insert_if_missing(),
+                    params.clone(),
+                ));
+                (RemoteConnectionFields::LOOKUP, params)
+            }
+        };
+        let with_connection = |sql: &str, params: Vec<SqlParam>| {
+            let mut bindings = connection_params.clone();
+            bindings.extend(params);
+            SqlBatchQuery::new(
+                format!("WITH connection(id) AS ({connection_lookup}) {sql}"),
+                bindings,
+            )
+        };
 
         for (path, bookmarks) in workspace.bookmarks {
             for bookmark in bookmarks {
@@ -2006,7 +2121,7 @@ impl WorkspaceDb {
                      VALUES (?1, ?2, ?3, ?4)",
                     vec![
                         SqlParam::int(workspace_id),
-                        text(path.to_string_lossy()),
+                        SqlParam::blob(path.as_os_str().as_encoded_bytes()),
                         SqlParam::int(bookmark.row as i64),
                         text(bookmark.label),
                     ],
@@ -2027,7 +2142,7 @@ impl WorkspaceDb {
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     vec![
                         SqlParam::int(workspace_id),
-                        text(path.to_string_lossy()),
+                        SqlParam::blob(path.as_os_str().as_encoded_bytes()),
                         SqlParam::int(breakpoint.row as i64),
                         optional_text(breakpoint.message.map(|value| value.to_string())),
                         optional_text(breakpoint.condition.map(|value| value.to_string())),
@@ -2054,13 +2169,12 @@ impl WorkspaceDb {
                         ToolchainScope::Project => (workspace_id, None, None),
                         ToolchainScope::Global => (0, None, None),
                     };
-                queries.push(SqlBatchQuery::new(
+                queries.push(with_connection(
                     "INSERT OR REPLACE INTO user_toolchains(
                         remote_connection_id, workspace_id, worktree_root_path,
                         relative_worktree_path, language_name, name, path, raw_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     ) VALUES ((SELECT id FROM connection), ?, ?, ?, ?, ?, ?, ?)",
                     vec![
-                        SqlParam::null(),
                         SqlParam::int(toolchain_workspace_id),
                         text(worktree_root_path.unwrap_or_default()),
                         text(relative_worktree_path.unwrap_or_default()),
@@ -2074,18 +2188,17 @@ impl WorkspaceDb {
         }
 
         if !paths.paths.is_empty() {
-            queries.push(SqlBatchQuery::new(
+            queries.push(with_connection(
                 "DELETE FROM workspaces
-                 WHERE workspace_id != ?1 AND paths IS ?2 AND remote_connection_id IS ?3",
+                 WHERE workspace_id != ? AND paths IS ? AND remote_connection_id IS (SELECT id FROM connection)",
                 vec![
                     SqlParam::int(workspace_id),
                     text(paths.paths.clone()),
-                    SqlParam::null(),
                 ],
             ));
         }
 
-        queries.push(SqlBatchQuery::new(
+        queries.push(with_connection(
             "INSERT INTO workspaces(
                 workspace_id, paths, paths_order, identity_paths, identity_paths_order,
                 remote_connection_id, left_dock_visible, left_dock_active_panel,
@@ -2093,17 +2206,18 @@ impl WorkspaceDb {
                 right_dock_zoom, bottom_dock_visible, bottom_dock_active_panel,
                 bottom_dock_zoom, session_id, window_id, timestamp
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, CURRENT_TIMESTAMP
+                ?, ?, ?, ?, ?, (SELECT id FROM connection), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                CURRENT_TIMESTAMP
              )
              ON CONFLICT DO UPDATE SET
-                paths = ?2, paths_order = ?3, identity_paths = ?4,
-                identity_paths_order = ?5, remote_connection_id = ?6,
-                left_dock_visible = ?7, left_dock_active_panel = ?8,
-                left_dock_zoom = ?9, right_dock_visible = ?10,
-                right_dock_active_panel = ?11, right_dock_zoom = ?12,
-                bottom_dock_visible = ?13, bottom_dock_active_panel = ?14,
-                bottom_dock_zoom = ?15, session_id = ?16, window_id = ?17,
+                paths = excluded.paths, paths_order = excluded.paths_order,
+                identity_paths = excluded.identity_paths, identity_paths_order = excluded.identity_paths_order,
+                remote_connection_id = excluded.remote_connection_id,
+                left_dock_visible = excluded.left_dock_visible, left_dock_active_panel = excluded.left_dock_active_panel,
+                left_dock_zoom = excluded.left_dock_zoom, right_dock_visible = excluded.right_dock_visible,
+                right_dock_active_panel = excluded.right_dock_active_panel, right_dock_zoom = excluded.right_dock_zoom,
+                bottom_dock_visible = excluded.bottom_dock_visible, bottom_dock_active_panel = excluded.bottom_dock_active_panel,
+                bottom_dock_zoom = excluded.bottom_dock_zoom, session_id = excluded.session_id, window_id = excluded.window_id,
                 timestamp = CURRENT_TIMESTAMP",
             vec![
                 SqlParam::int(workspace_id),
@@ -2111,7 +2225,6 @@ impl WorkspaceDb {
                 text(paths.order),
                 optional_text(identity_paths.as_ref().map(|paths| paths.paths.clone())),
                 optional_text(identity_paths.as_ref().map(|paths| paths.order.clone())),
-                SqlParam::null(),
                 SqlParam::int(i64::from(workspace.docks.left.visible)),
                 optional_text(workspace.docks.left.active_panel),
                 SqlParam::int(i64::from(workspace.docks.left.zoom)),
@@ -2126,10 +2239,47 @@ impl WorkspaceDb {
             ],
         ));
 
+        queries.push(SqlBatchQuery::new(
+            "DELETE FROM recent_navigation_history WHERE workspace_id = ?",
+            vec![SqlParam::int(workspace_id)],
+        ));
+        for (position, path) in workspace.recent_navigation_history.iter().enumerate() {
+            queries.push(SqlBatchQuery::new(
+                "INSERT INTO recent_navigation_history(workspace_id, path, position) VALUES (?, ?, ?)",
+                vec![
+                    SqlParam::int(workspace_id),
+                    SqlParam::blob(path.as_os_str().as_encoded_bytes()),
+                    SqlParam::int(position as i64),
+                ],
+            ));
+        }
+
         push_pane_group(&mut queries, workspace_id, &workspace.center_group, None);
         execute_batch_async(queries).await
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) async fn get_or_create_remote_connection(
+        &self,
+        options: RemoteConnectionOptions,
+    ) -> Result<RemoteConnectionId> {
+        let sql = format!(
+            "{}; {}",
+            RemoteConnectionFields::insert_if_missing(),
+            RemoteConnectionFields::LOOKUP
+        );
+        let params = RemoteConnectionFields::from(&options).into_params();
+        let result = sqlez::remote_sql::execute_async(&sql, &params).await?;
+        let id = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(sql_cell_i64)
+            .context("Missing remote connection ID")?;
+        Ok(RemoteConnectionId(u64::try_from(id)?))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn get_or_create_remote_connection(
         &self,
         options: RemoteConnectionOptions,
@@ -2138,54 +2288,19 @@ impl WorkspaceDb {
             .await
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn get_or_create_remote_connection_internal(
         this: &Connection,
         options: &RemoteConnectionOptions,
     ) -> Result<RemoteConnectionId> {
-        let kind;
-        let user: Option<Cow<'_, str>>;
-        let mut host = None;
-        let mut port = None;
-        let mut distro = None;
-
-        match options {
-            RemoteConnectionOptions::Ssh(options) => {
-                kind = RemoteConnectionKind::Ssh;
-                host = Some(options.host.to_cow());
-                port = options.port;
-                user = options.username.as_deref().map(Cow::Borrowed);
-            }
-            RemoteConnectionOptions::Wsl(options) => {
-                kind = RemoteConnectionKind::Wsl;
-                distro = Some(options.distro_name.as_str());
-                user = options.user.as_deref().map(Cow::Borrowed);
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            RemoteConnectionOptions::Mock(options) => {
-                kind = RemoteConnectionKind::Ssh;
-                host = Some(format!("mock-{}", options.id).into());
-                user = Some(format!("mock-user-{}", options.id).into());
-            }
-        }
-
-        Self::get_or_create_remote_connection_query(
-            this,
-            kind,
-            host.as_deref(),
-            port,
-            user.as_deref(),
-            distro,
-        )
-    }
-
-    fn get_or_create_remote_connection_query(
-        this: &Connection,
-        kind: RemoteConnectionKind,
-        host: Option<&str>,
-        port: Option<u16>,
-        user: Option<&str>,
-        distro: Option<&str>,
-    ) -> Result<RemoteConnectionId> {
+        let fields = RemoteConnectionFields::from(options);
+        let params = (
+            fields.kind.serialize(),
+            fields.host.as_deref(),
+            fields.port,
+            fields.user.as_deref(),
+            fields.distro,
+        );
         if let Some(id) = this.select_row_bound(sql!(
             SELECT id
             FROM remote_connections
@@ -2196,7 +2311,7 @@ impl WorkspaceDb {
                 user IS ? AND
                 distro IS ?
             LIMIT 1
-        ))?((kind.serialize(), host, port, user, distro))?
+        ))?(params)?
         {
             Ok(RemoteConnectionId(id))
         } else {
@@ -2209,7 +2324,7 @@ impl WorkspaceDb {
                     distro
                 ) VALUES (?1, ?2, ?3, ?4, ?5)
                 RETURNING id
-            ))?((kind.serialize(), host, port, user, distro))?
+            ))?(params)?
             .context("failed to insert remote project")?;
             Ok(RemoteConnectionId(id))
         }
@@ -2382,12 +2497,9 @@ impl WorkspaceDb {
         &self,
         id: RemoteConnectionId,
     ) -> Result<RemoteConnectionOptions> {
-        let (kind, host, port, user, distro) = self.select_row_bound(sql!(
-            SELECT kind, host, port, user, distro
-            FROM remote_connections
-            WHERE id = ?
-        ))?(id.0)?
-        .context("no such remote connection")?;
+        let (kind, host, port, user, distro) =
+            self.select_row_bound(remote_connection_query())?(id.0)?
+                .context("no such remote connection")?;
         Self::remote_connection_from_row(kind, host, port, user, distro)
             .context("invalid remote_connection row")
     }
@@ -2803,12 +2915,16 @@ impl WorkspaceDb {
         Ok(())
     }
 
-    query! {
-        pub async fn update_timestamp(workspace_id: WorkspaceId) -> Result<()> {
-            UPDATE workspaces
-            SET timestamp = CURRENT_TIMESTAMP
-            WHERE workspace_id = ?
+    pub async fn update_timestamp(&self, workspace_id: WorkspaceId) -> Result<()> {
+        let sql = sql!(UPDATE workspaces SET timestamp = CURRENT_TIMESTAMP WHERE workspace_id = ?);
+        #[cfg(target_family = "wasm")]
+        {
+            let query = Statement::batch_query(self, sql, &workspace_id)?;
+            sqlez::remote_sql::execute_batch_async(vec![query]).await
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.write(move |conn| conn.exec_bound(sql)?(workspace_id))
+            .await
     }
 
     #[cfg(test)]
@@ -2820,18 +2936,56 @@ impl WorkspaceDb {
         }
     }
 
-    query! {
-        pub(crate) async fn set_window_open_status(workspace_id: WorkspaceId, bounds: SerializedWindowBounds, display: Uuid, native_window_state: Option<Vec<u8>>) -> Result<()> {
-            UPDATE workspaces
-            SET window_state = ?2,
-                window_x = ?3,
-                window_y = ?4,
-                window_width = ?5,
-                window_height = ?6,
-                display = ?7,
-                native_window_state = ?8
-            WHERE workspace_id = ?1
+    #[cfg(target_family = "wasm")]
+    pub(crate) async fn save_window_bounds_web(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        bounds: WindowBounds,
+        display: Uuid,
+        native_window_state: Option<Vec<u8>>,
+        save_default: bool,
+    ) -> Result<()> {
+        let mut queries = Vec::new();
+        if save_default || workspace_id.is_none() {
+            let json = serde_json::to_string(&(display, WindowBoundsJson::from(bounds)))?;
+            queries.push(Statement::batch_query(
+                self,
+                "INSERT OR REPLACE INTO kv_store(key, value) VALUES (?, ?)",
+                &(DEFAULT_WINDOW_BOUNDS_KEY, json),
+            )?);
         }
+        if let Some(workspace_id) = workspace_id {
+            queries.push(Statement::batch_query(
+                self,
+                UPDATE_WINDOW_OPEN_STATUS,
+                &(
+                    workspace_id,
+                    SerializedWindowBounds(bounds),
+                    display,
+                    native_window_state,
+                ),
+            )?);
+        }
+        sqlez::remote_sql::execute_batch_async(queries).await
+    }
+
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) async fn set_window_open_status(
+        &self,
+        workspace_id: WorkspaceId,
+        bounds: SerializedWindowBounds,
+        display: Uuid,
+        native_window_state: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            conn.exec_bound(UPDATE_WINDOW_OPEN_STATUS)?((
+                workspace_id,
+                bounds,
+                display,
+                native_window_state,
+            ))
+        })
+        .await
     }
 
     query! {

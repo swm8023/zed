@@ -1162,8 +1162,12 @@ pub struct Editor {
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
     _scroll_cursor_center_top_bottom_task: Task<()>,
-    serialize_selections: Task<()>,
-    serialize_folds: Task<()>,
+    serialize_selections: project::debounced_delay::DebouncedDelay<Editor>,
+    serialize_folds: project::debounced_delay::DebouncedDelay<Editor>,
+    #[cfg(target_family = "wasm")]
+    load_file_folds: Option<Task<()>>,
+    #[cfg(target_family = "wasm")]
+    persist_restored_view: Option<Arc<std::sync::atomic::AtomicBool>>,
     minimap: Option<Entity<Self>>,
     pub change_list: ChangeList,
     inline_value_cache: InlineValueCache,
@@ -2535,8 +2539,12 @@ impl Editor {
             _scroll_cursor_center_top_bottom_task: Task::ready(()),
             selection_mark_mode: false,
             toggle_fold_multiple_buffers: Task::ready(()),
-            serialize_selections: Task::ready(()),
-            serialize_folds: Task::ready(()),
+            serialize_selections: Default::default(),
+            serialize_folds: Default::default(),
+            #[cfg(target_family = "wasm")]
+            load_file_folds: None,
+            #[cfg(target_family = "wasm")]
+            persist_restored_view: None,
             text_style_refinement: None,
             load_diff_task: None,
             diff_hunk_renderer: None,
@@ -11202,6 +11210,11 @@ impl Editor {
         }
 
         self.read_scroll_position_from_db(item_id, workspace_id, window, cx);
+        #[cfg(target_family = "wasm")]
+        if item_id != cx.entity_id().as_u64() {
+            // Workspace cleanup removes the old item ID once restoration finishes.
+            self.persist_restored_view = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        }
     }
 
     pub fn lsp_data_enabled(&self) -> bool {

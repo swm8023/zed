@@ -9,6 +9,7 @@ use db::{
     sqlez_macros::sql,
 };
 use fs::MTime;
+#[cfg(not(target_family = "wasm"))]
 use itertools::Itertools as _;
 use std::{
     path::{Path, PathBuf},
@@ -235,9 +236,71 @@ db::static_connection!(EditorDb, [WorkspaceDb]);
 // https://www.sqlite.org/limits.html
 // > <..> the maximum value of a host parameter number is SQLITE_MAX_VARIABLE_NUMBER,
 // > which defaults to <..> 32766 for SQLite versions after 3.32.0.
+#[cfg(not(target_family = "wasm"))]
 const MAX_QUERY_PLACEHOLDERS: usize = 32000;
 
+const SAVE_EDITOR: &str = sql!(
+    INSERT INTO editors
+        (item_id, workspace_id, path, buffer_path, contents, language, mtime_seconds, mtime_nanos)
+    VALUES
+        (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    ON CONFLICT DO UPDATE SET
+        item_id = ?1,
+        workspace_id = ?2,
+        path = ?3,
+        buffer_path = ?4,
+        contents = ?5,
+        language = ?6,
+        mtime_seconds = ?7,
+        mtime_nanos = ?8
+);
+
+const SAVE_SCROLL_POSITION: &str = sql!(
+    UPDATE OR IGNORE editors
+    SET
+        scroll_top_row = ?3,
+        scroll_horizontal_offset = ?4,
+        scroll_vertical_offset = ?5
+    WHERE item_id = ?1 AND workspace_id = ?2
+);
+
+pub(crate) type StoredFold = (usize, usize, Option<String>, Option<String>);
+
+const FILE_FOLDS_QUERY: &str = sql!(
+    SELECT start, end, start_fingerprint, end_fingerprint FROM file_folds
+    WHERE workspace_id = ?1 AND path = ?2 ORDER BY start
+);
+
 impl EditorDb {
+    async fn write_statement<B: Bind + Send + 'static>(
+        &self,
+        sql: &'static str,
+        bindings: B,
+    ) -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        {
+            let query = Statement::batch_query(self, sql, &bindings)?;
+            db::sqlez::remote_sql::execute_batch_async(vec![query]).await
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.write(move |conn| conn.exec_bound(sql)?(bindings))
+            .await
+    }
+
+    #[cfg(target_family = "wasm")]
+    async fn prefetch_file_folds(workspace_id: WorkspaceId, path: &Path) -> Result<()> {
+        use db::sqlez::remote_sql::{SqlParam, prefetch_query};
+
+        prefetch_query(
+            FILE_FOLDS_QUERY,
+            &[
+                SqlParam::int(workspace_id.into()),
+                SqlParam::blob(path.as_os_str().as_encoded_bytes()),
+            ],
+        )
+        .await
+    }
+
     #[cfg(target_family = "wasm")]
     pub async fn prefetch_metadata(
         item_id: ItemId,
@@ -246,31 +309,14 @@ impl EditorDb {
     ) -> Result<()> {
         use db::sqlez::remote_sql::{SqlParam, prefetch_query};
 
-        let workspace_id = serde_json::to_value(workspace_id)?
-            .as_i64()
-            .ok_or_else(|| anyhow::anyhow!("workspace id is not an integer"))?;
-        let item_id = SqlParam::int(item_id as i64);
-        let workspace_id = SqlParam::int(workspace_id);
-        let file_workspace_id = workspace_id.clone();
         let file_folds = async {
-            if let Some(file_path) = file_path.as_deref() {
-                let params = [
-                    file_workspace_id,
-                    SqlParam::blob(file_path.as_os_str().as_encoded_bytes()),
-                ];
-                prefetch_query(
-                    sql!(
-                        SELECT start, end, start_fingerprint, end_fingerprint
-                        FROM file_folds
-                        WHERE workspace_id = ?1 AND path = ?2
-                        ORDER BY start
-                    ),
-                    &params,
-                )
-                .await?;
+            if let Some(path) = file_path.as_deref() {
+                Self::prefetch_file_folds(workspace_id, path).await?;
             }
             Ok::<_, anyhow::Error>(())
         };
+        let item_id = SqlParam::int(item_id as i64);
+        let workspace_id = SqlParam::int(workspace_id.into());
         let editor_folds_params = [item_id.clone(), workspace_id.clone()];
         let editor_folds = prefetch_query(
             sql!(
@@ -286,6 +332,7 @@ impl EditorDb {
                 SELECT start, end
                 FROM editor_selections
                 WHERE editor_id = ?1 AND workspace_id = ?2
+                ORDER BY item_id
             ),
             &selection_params,
         );
@@ -309,22 +356,14 @@ impl EditorDb {
         }
     }
 
-    query! {
-        pub async fn save_serialized_editor(item_id: ItemId, workspace_id: WorkspaceId, serialized_editor: SerializedEditor) -> Result<()> {
-            INSERT INTO editors
-                (item_id, workspace_id, path, buffer_path, contents, language, mtime_seconds, mtime_nanos)
-            VALUES
-                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT DO UPDATE SET
-                item_id = ?1,
-                workspace_id = ?2,
-                path = ?3,
-                buffer_path = ?4,
-                contents = ?5,
-                language = ?6,
-                mtime_seconds = ?7,
-                mtime_nanos = ?8
-        }
+    pub async fn save_serialized_editor(
+        &self,
+        item_id: ItemId,
+        workspace_id: WorkspaceId,
+        serialized_editor: SerializedEditor,
+    ) -> Result<()> {
+        self.write_statement(SAVE_EDITOR, (item_id, workspace_id, serialized_editor))
+            .await
     }
 
     // Returns the scroll top row, and offset
@@ -336,21 +375,25 @@ impl EditorDb {
         }
     }
 
-    query! {
-        pub async fn save_scroll_position(
-            item_id: ItemId,
-            workspace_id: WorkspaceId,
-            top_row: u32,
-            vertical_offset: f64,
-            horizontal_offset: f64
-        ) -> Result<()> {
-            UPDATE OR IGNORE editors
-            SET
-                scroll_top_row = ?3,
-                scroll_horizontal_offset = ?4,
-                scroll_vertical_offset = ?5
-            WHERE item_id = ?1 AND workspace_id = ?2
-        }
+    pub async fn save_scroll_position(
+        &self,
+        item_id: ItemId,
+        workspace_id: WorkspaceId,
+        top_row: u32,
+        horizontal_offset: f64,
+        vertical_offset: f64,
+    ) -> Result<()> {
+        self.write_statement(
+            SAVE_SCROLL_POSITION,
+            (
+                item_id,
+                workspace_id,
+                top_row,
+                horizontal_offset,
+                vertical_offset,
+            ),
+        )
+        .await
     }
 
     query! {
@@ -376,18 +419,87 @@ impl EditorDb {
         }
     }
 
-    query! {
-        pub fn get_file_folds(
-            workspace_id: WorkspaceId,
-            path: &Path
-        ) -> Result<Vec<(usize, usize, Option<String>, Option<String>)>> {
-            SELECT start, end, start_fingerprint, end_fingerprint
-            FROM file_folds
-            WHERE workspace_id = ?1 AND path = ?2
-            ORDER BY start
-        }
+    pub fn get_file_folds(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &Path,
+    ) -> Result<Vec<StoredFold>> {
+        self.select_bound(FILE_FOLDS_QUERY)?((workspace_id, path))
     }
 
+    #[cfg(target_family = "wasm")]
+    pub async fn get_file_folds_async(
+        &self,
+        workspace_id: WorkspaceId,
+        path: &Path,
+    ) -> Result<Vec<StoredFold>> {
+        let mut statement = Statement::prepare(self, FILE_FOLDS_QUERY)?;
+        statement
+            .with_bindings(&(workspace_id, path))?
+            .rows_async()
+            .await
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub async fn save_restored_editor(
+        &self,
+        editor_id: ItemId,
+        workspace_id: WorkspaceId,
+        editor: SerializedEditor,
+        scroll: (u32, f64, f64),
+        selections: Vec<(usize, usize)>,
+    ) -> Result<()> {
+        let (top, x, y) = scroll;
+        let mut queries = vec![
+            Statement::batch_query(self, SAVE_EDITOR, &(editor_id, workspace_id, editor))?,
+            Statement::batch_query(
+                self,
+                SAVE_SCROLL_POSITION,
+                &(editor_id, workspace_id, top, x, y),
+            )?,
+        ];
+        queries.extend(self.selection_queries(editor_id, workspace_id, &selections)?);
+        db::sqlez::remote_sql::execute_batch_async(queries).await
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub async fn save_editor_selections(
+        &self,
+        editor_id: ItemId,
+        workspace_id: WorkspaceId,
+        selections: Vec<(usize, usize)>,
+    ) -> Result<()> {
+        let queries = self.selection_queries(editor_id, workspace_id, &selections)?;
+        db::sqlez::remote_sql::execute_batch_async(Vec::from(queries)).await
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn selection_queries(
+        &self,
+        editor_id: ItemId,
+        workspace_id: WorkspaceId,
+        selections: &[(usize, usize)],
+    ) -> Result<[db::sqlez::remote_sql::SqlBatchQuery; 2]> {
+        let clear = Statement::batch_query(
+            self,
+            "DELETE FROM editor_selections WHERE editor_id = ?1 AND workspace_id = ?2",
+            &(editor_id, workspace_id),
+        )?;
+        // An editor may close before its first state has been written.
+        let insert = Statement::batch_query(
+            self,
+            "
+            INSERT INTO editor_selections (editor_id, workspace_id, start, end)
+            SELECT ?1, ?2, json_extract(value, '$[0]'), json_extract(value, '$[1]')
+            FROM json_each(?3)
+            WHERE EXISTS (SELECT 1 FROM editors WHERE item_id = ?1 AND workspace_id = ?2)
+            ORDER BY key",
+            &(editor_id, workspace_id, serde_json::to_string(selections)?),
+        )?;
+        Ok([clear, insert])
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub async fn save_editor_selections(
         &self,
         editor_id: ItemId,
@@ -452,6 +564,28 @@ VALUES {placeholders};
         Ok(())
     }
 
+    #[cfg(target_family = "wasm")]
+    pub async fn save_file_folds(
+        &self,
+        workspace_id: WorkspaceId,
+        path: Arc<Path>,
+        folds: Vec<(usize, usize, String, String)>,
+    ) -> Result<()> {
+        let clear = Statement::batch_query(
+            self,
+            "DELETE FROM file_folds WHERE workspace_id = ?1 AND path = ?2",
+            &(workspace_id, path.as_ref()),
+        )?;
+        let insert = Statement::batch_query(self, "
+            INSERT INTO file_folds (workspace_id, path, start, end, start_fingerprint, end_fingerprint)
+            SELECT ?1, ?2, json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                json_extract(value, '$[2]'), json_extract(value, '$[3]')
+            FROM json_each(?3)",
+            &(workspace_id, path, serde_json::to_string(&folds)?))?;
+        db::sqlez::remote_sql::execute_batch_async(vec![clear, insert]).await
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub async fn save_file_folds(
         &self,
         workspace_id: WorkspaceId,
@@ -482,11 +616,12 @@ VALUES {placeholders};
         workspace_id: WorkspaceId,
         path: Arc<Path>,
     ) -> Result<()> {
-        self.write(move |conn| {
-            conn.exec_bound(sql!(
+        self.write_statement(
+            sql!(
                 DELETE FROM file_folds WHERE workspace_id = ?1 AND path = ?2;
-            ))?((workspace_id, path.as_ref()))
-        })
+            ),
+            (workspace_id, path),
+        )
         .await
     }
 }

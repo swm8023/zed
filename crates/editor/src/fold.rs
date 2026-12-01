@@ -820,6 +820,9 @@ impl Editor {
     pub(super) fn folds_did_change(&mut self, cx: &mut Context<Self>) {
         use text::ToOffset as _;
 
+        #[cfg(target_family = "wasm")]
+        self.load_file_folds.take();
+
         if self.mode.is_minimap()
             || WorkspaceSettings::get(None, cx).restore_on_startup
                 == RestoreOnStartupBehavior::EmptyTab
@@ -857,7 +860,6 @@ impl Editor {
             return;
         };
 
-        let background_executor = cx.background_executor().clone();
         const FINGERPRINT_LEN: usize = 32;
         let db_folds = display_snapshot
             .folds_in_range(MultiBufferOffset(0)..display_snapshot.buffer_snapshot().len())
@@ -893,23 +895,27 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         let db = EditorDb::global(cx);
-        self.serialize_folds = cx.background_spawn(async move {
-            background_executor.timer(SERIALIZATION_THROTTLE_TIME).await;
-            if db_folds.is_empty() {
-                // No folds - delete any persisted folds for this file
-                db.delete_file_folds(workspace_id, file_path)
-                    .await
-                    .with_context(|| format!("deleting file folds for workspace {workspace_id:?}"))
-                    .log_err();
-            } else {
-                db.save_file_folds(workspace_id, file_path, db_folds)
-                    .await
-                    .with_context(|| {
-                        format!("persisting file folds for workspace {workspace_id:?}")
-                    })
-                    .log_err();
-            }
-        });
+        self.serialize_folds
+            .fire_new(SERIALIZATION_THROTTLE_TIME, cx, move |_, cx| {
+                cx.background_spawn(async move {
+                    if db_folds.is_empty() {
+                        // No folds - delete any persisted folds for this file
+                        db.delete_file_folds(workspace_id, file_path)
+                            .await
+                            .with_context(|| {
+                                format!("deleting file folds for workspace {workspace_id:?}")
+                            })
+                            .log_err();
+                    } else {
+                        db.save_file_folds(workspace_id, file_path, db_folds)
+                            .await
+                            .with_context(|| {
+                                format!("persisting file folds for workspace {workspace_id:?}")
+                            })
+                            .log_err();
+                    }
+                })
+            });
     }
 
     pub(super) fn refresh_single_line_folds(
@@ -1004,12 +1010,50 @@ impl Editor {
             return;
         }
 
-        let Some(folds) = EditorDb::global(cx)
+        #[cfg(target_family = "wasm")]
+        {
+            let db = EditorDb::global(cx);
+            self.load_file_folds = Some(cx.spawn_in(window, async move |editor, cx| {
+                let Some(folds) = db
+                    .get_file_folds_async(workspace_id, &file_path)
+                    .await
+                    .log_err()
+                else {
+                    return;
+                };
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        if editor.workspace.as_ref().and_then(|(_, id)| *id) == Some(workspace_id)
+                            && editor
+                                .buffer()
+                                .read(cx)
+                                .as_singleton()
+                                .is_some_and(|buffer| {
+                                    project::File::from_dyn(buffer.read(cx).file())
+                                        .is_some_and(|file| file.abs_path(cx) == file_path)
+                                })
+                        {
+                            editor.restore_file_folds(folds, window, cx);
+                        }
+                    })
+                    .ok();
+            }));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(folds) = EditorDb::global(cx)
             .get_file_folds(workspace_id, &file_path)
             .log_err()
-        else {
-            return;
-        };
+        {
+            self.restore_file_folds(folds, window, cx);
+        }
+    }
+
+    fn restore_file_folds(
+        &mut self,
+        folds: Vec<crate::persistence::StoredFold>,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) {
         if folds.is_empty() {
             return;
         }

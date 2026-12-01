@@ -200,6 +200,25 @@ impl<'a> Statement<'a> {
             .collect()
     }
 
+    pub fn batch_query(
+        connection: &'a Connection,
+        sql: &str,
+        bindings: &impl Bind,
+    ) -> Result<remote_sql::SqlBatchQuery> {
+        let mut statement = Self::prepare(connection, sql)?;
+        statement.bind(bindings, 1)?;
+        let params = statement
+            .binds
+            .take()
+            .into_iter()
+            .map(|slot| slot.unwrap_or(SqlParam::Null))
+            .collect();
+        Ok(remote_sql::SqlBatchQuery::new(
+            std::mem::take(&mut statement.sql),
+            params,
+        ))
+    }
+
     fn ensure_executed(&mut self) -> Result<()> {
         if self.executed {
             return Ok(());
@@ -251,6 +270,13 @@ impl<'a> Statement<'a> {
 
     pub fn rows<R: Column>(&mut self) -> Result<Vec<R>> {
         self.map(|this| this.column::<R>())
+    }
+
+    pub async fn rows_async<R: Column>(&mut self) -> Result<Vec<R>> {
+        self.result = remote_sql::prefetch_query_result(&self.sql, &self.params_vec()).await?;
+        self.executed = true;
+        self.next_row = 0;
+        self.rows()
     }
 
     pub fn single<R>(&mut self, callback: impl FnOnce(&mut Statement) -> Result<R>) -> Result<R> {

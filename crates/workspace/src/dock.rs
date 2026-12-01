@@ -385,6 +385,55 @@ pub struct PanelButtons {
 
 pub(crate) const PANEL_SIZE_STATE_KEY: &str = "dock_panel_size";
 
+#[cfg(target_family = "wasm")]
+#[derive(Default)]
+struct PendingPanelSizes(collections::HashMap<String, String>);
+
+#[cfg(target_family = "wasm")]
+impl gpui::Global for PendingPanelSizes {}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn queue_panel_size_write(key: String, size: PanelSizeState, cx: &mut App) {
+    use sqlez::remote_sql::{SqlBatchQuery, SqlParam, execute_batch_async};
+
+    let Some(value) = serde_json::to_string(&size).log_err() else {
+        return;
+    };
+    let pending = cx.default_global::<PendingPanelSizes>();
+    let start_writer = pending.0.is_empty();
+    pending.0.insert(key, value);
+    if start_writer {
+        cx.spawn(async move |cx| {
+            loop {
+                let batch = cx.read_global(|sizes: &PendingPanelSizes, _| sizes.0.clone());
+                let queries = batch
+                    .iter()
+                    .map(|(key, value)| {
+                        SqlBatchQuery::new(
+                            "INSERT OR REPLACE INTO scoped_kv_store(namespace, key, value) VALUES (?, ?, ?)",
+                            vec![
+                                SqlParam::text(PANEL_SIZE_STATE_KEY),
+                                SqlParam::text(key),
+                                SqlParam::text(value),
+                            ],
+                        )
+                    })
+                    .collect();
+                execute_batch_async(queries).await.log_err();
+                let finished = cx.update_global(|sizes: &mut PendingPanelSizes, _| {
+                    // Resizes that arrived while awaiting the Hub need a subsequent write.
+                    sizes.0.retain(|key, value| batch.get(key) != Some(&*value));
+                    sizes.0.is_empty()
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
 fn panel_uses_flexible_width(
     position: DockPosition,
     panel: &dyn PanelHandle,
@@ -1248,10 +1297,18 @@ impl Dock {
             .database_id()
             .map(|id| i64::from(id).to_string())
             .or(workspace.session_id())?;
+        let key = format!("{workspace_id}:{panel_key}");
+        #[cfg(target_family = "wasm")]
+        if let Some(json) = cx
+            .try_global::<PendingPanelSizes>()
+            .and_then(|sizes| sizes.0.get(&key))
+        {
+            return serde_json::from_str(json).log_err();
+        }
         let kvp = KeyValueStore::global(cx);
         let scope = kvp.scoped(PANEL_SIZE_STATE_KEY);
         scope
-            .read(&format!("{workspace_id}:{panel_key}"))
+            .read(&key)
             .log_err()
             .flatten()
             .and_then(|json| serde_json::from_str::<PanelSizeState>(&json).log_err())

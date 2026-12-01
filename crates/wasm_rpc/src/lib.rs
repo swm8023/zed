@@ -55,7 +55,14 @@ export function zedRpcCreate(url, onOpen, onMessage, onClose, onError) {
     const identify = message => {
         const envelope = JSON.parse(message);
         envelope.session_id = state.sessionId;
-        return JSON.stringify(envelope);
+        const frame = JSON.stringify(envelope);
+        // An oversized frame closes the Hub's socket and destroys its session database.
+        const maxSqlFrameBytes = 2 * 1024 * 1024;
+        if (envelope.method.startsWith("Sql::") && frame.length * 3 > maxSqlFrameBytes &&
+            new TextEncoder().encode(frame).byteLength > maxSqlFrameBytes) {
+            throw new Error("Editor database request exceeds the 2 MiB limit");
+        }
+        return frame;
     };
 
     const scheduleReconnect = () => {
@@ -263,7 +270,7 @@ struct NotificationEnvelope {
 /// `Send` bound).
 #[derive(Clone)]
 pub struct RpcClient {
-    outgoing: mpsc::UnboundedSender<String>,
+    outgoing: mpsc::UnboundedSender<(u64, String)>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     notifications: Arc<Mutex<HashMap<String, Box<dyn Fn(Value) + Send>>>>,
     reconnect_subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<u64>>>>,
@@ -280,7 +287,7 @@ impl RpcClient {
         use wasm_bindgen::JsCast;
         use wasm_bindgen::prelude::*;
 
-        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<String>();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<(u64, String)>();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let notifications: Arc<Mutex<HashMap<String, Box<dyn Fn(Value) + Send>>>> =
@@ -433,12 +440,18 @@ impl RpcClient {
         onclose.forget();
         onerror.forget();
 
+        let pending_for_send = pending.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let _ = gate_rx.await;
-            while let Some(message) = outgoing_rx.next().await {
-                if let Err(error) = send_reconnecting_socket(&socket, &message) {
-                    web_sys::console::error_1(
-                        &format!("wasm_rpc: WebSocket queue failed: {error:?}").into(),
+            while let Some((id, message)) = outgoing_rx.next().await {
+                if let Err(error) = send_reconnecting_socket(&socket, &message)
+                    && let Some(sender) = lock_shared(&pending_for_send).remove(&id)
+                    && sender
+                        .send(Err(format!("WebSocket send failed: {error:?}")))
+                        .is_err()
+                {
+                    web_sys::console::debug_1(
+                        &"WebSocket request was cancelled before send failure".into(),
                     );
                 }
             }
@@ -491,9 +504,10 @@ impl RpcClient {
             lock_shared(&self.pending).insert(id, tx);
         }
 
-        self.outgoing
-            .unbounded_send(json)
-            .map_err(|_| anyhow!("remote outgoing channel closed"))?;
+        if self.outgoing.unbounded_send((id, json)).is_err() {
+            lock_shared(&self.pending).remove(&id);
+            return Err(anyhow!("remote outgoing channel closed"));
+        }
 
         match rx.await {
             Ok(Ok(value)) => {

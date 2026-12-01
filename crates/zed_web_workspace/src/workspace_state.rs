@@ -8,6 +8,7 @@ use sqlez::remote_sql::{self, BrowserDraft, SqlBatchQuery, SqlCell, SqlParam};
 const TABLES: &[&str] = &[
     "remote_connections",
     "workspaces",
+    "recent_navigation_history",
     "pane_groups",
     "panes",
     "center_panes",
@@ -16,6 +17,7 @@ const TABLES: &[&str] = &[
     "editor_selections",
     "editor_folds",
     "file_folds",
+    "scoped_kv_store",
 ];
 const MAX_STATE_SIZE: usize = 1024 * 1024;
 
@@ -35,6 +37,7 @@ pub async fn capture() -> Result<Option<String>> {
                           language, mtime_seconds, mtime_nanos FROM editors"
                 .to_owned(),
             "pane_groups" => "SELECT * FROM pane_groups ORDER BY group_id".to_owned(),
+            "scoped_kv_store" => "SELECT namespace, key, value FROM scoped_kv_store WHERE namespace = 'dock_panel_size'".to_owned(),
             name => format!("SELECT * FROM {name}"),
         };
         let table = remote_sql::prefetch_query_result(&sql, &[]).await?;
@@ -89,13 +92,28 @@ pub async fn restore(state: &str, drafts: &[BrowserDraft]) -> Result<HashSet<usi
         );
         let columns = table.columns.join(", ");
         let parameters = vec!["?"; table.columns.len()].join(", ");
-        let sql = format!("INSERT INTO {name} ({columns}) VALUES ({parameters})");
+        let sql = if *name == "scoped_kv_store" {
+            ensure!(
+                table.columns == ["namespace", "key", "value"],
+                "Invalid dock size columns"
+            );
+            "INSERT OR REPLACE INTO scoped_kv_store (namespace, key, value) VALUES (?, ?, ?)"
+                .to_owned()
+        } else {
+            format!("INSERT INTO {name} ({columns}) VALUES ({parameters})")
+        };
         for row in &table.rows {
             ensure!(
                 row.len() == table.columns.len(),
                 "Invalid workspace state row"
             );
             let mut row = row.clone();
+            if *name == "scoped_kv_store" {
+                ensure!(
+                    matches!(row.first(), Some(SqlParam::Text(namespace)) if namespace == "dock_panel_size"),
+                    "Invalid dock size namespace"
+                );
+            }
             if *name == "editors"
                 && let Some(index) = apply_draft(&table.columns, &mut row, drafts)
             {
