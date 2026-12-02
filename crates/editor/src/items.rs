@@ -45,7 +45,7 @@ use std::{
     sync::Arc,
 };
 use text::{BufferId, BufferSnapshot, OffsetRangeExt, Selection, ToPoint as _};
-use ui::{IconDecorationKind, prelude::*};
+use ui::{IconDecorationKind, Tab, prelude::*};
 use util::{
     ResultExt, TryFutureExt, debug_panic,
     paths::{PathExt, UrlExt as _},
@@ -770,6 +770,13 @@ impl Item for Editor {
                 .unwrap_or_else(|| entry_label_color(params.selected))
         } else {
             entry_label_color(params.selected)
+        };
+        let label_color = if matches!(label_color, Color::Default | Color::Muted) {
+            Tab::themed_foreground(params.selected, !params.deemphasized, cx)
+                .map(Color::from)
+                .unwrap_or(label_color)
+        } else {
+            label_color
         };
 
         let description = params.detail.and_then(|detail| {

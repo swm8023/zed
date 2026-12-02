@@ -464,11 +464,75 @@ pub fn theme_colors_refinement(
             .tab_active_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        tab_active_foreground: this
+            .tab_active_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_inactive_foreground: this
+            .tab_inactive_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_border: this
+            .tab_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_active_border_top: this
+            .tab_active_border_top
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_hover_background: this
+            .tab_hover_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_active_background: this
+            .tab_unfocused_active_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_inactive_background: this
+            .tab_unfocused_inactive_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_active_foreground: this
+            .tab_unfocused_active_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_inactive_foreground: this
+            .tab_unfocused_inactive_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_active_border_top: this
+            .tab_unfocused_active_border_top
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_hover_background: this
+            .tab_unfocused_hover_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         search_match_background,
         search_active_match_background,
         panel_background,
         panel_focused_border: this
             .panel_focused_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_foreground: this
+            .panel_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_active_selection_background: this
+            .panel_active_selection_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_active_selection_foreground: this
+            .panel_active_selection_foreground
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_inactive_selection_background: this
+            .panel_inactive_selection_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_inactive_selection_foreground: this
+            .panel_inactive_selection_foreground
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
         panel_indent_guide: this

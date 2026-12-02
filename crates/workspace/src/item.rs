@@ -28,7 +28,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use ui::{Color, Icon, IntoElement, Label, LabelCommon};
+use ui::{Color, Icon, IntoElement, Label, LabelCommon, Tab};
 use util::ResultExt;
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +126,7 @@ pub struct TabContentParams {
     pub detail: Option<usize>,
     pub selected: bool,
     pub preview: bool,
-    /// Tab content should be deemphasized when active pane does not have focus.
+    /// Whether the tab belongs to an inactive pane.
     pub deemphasized: bool,
     /// Maximum character length for the title. None = use the item's own default (typically MAX_TAB_TITLE_LEN).
     pub max_title_len: Option<usize>,
@@ -174,7 +174,11 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
 
         Label::new(text)
             .single_line()
-            .color(params.text_color())
+            .color(
+                Tab::themed_foreground(params.selected, !params.deemphasized, cx)
+                    .map(Color::from)
+                    .unwrap_or_else(|| params.text_color()),
+            )
             .into_any_element()
     }
 

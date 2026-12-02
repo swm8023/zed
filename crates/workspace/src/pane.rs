@@ -2879,6 +2879,10 @@ impl Pane {
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
         let is_active = ix == self.active_item_index;
+        let is_active_pane = self
+            .workspace
+            .upgrade()
+            .is_none_or(|workspace| workspace.read(cx).active_pane().entity_id() == cx.entity_id());
         let is_preview = self
             .preview_item_id
             .map(|id| id == item.item_id())
@@ -2889,7 +2893,7 @@ impl Pane {
                 detail: Some(detail),
                 selected: is_active,
                 preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
+                deemphasized: !is_active_pane,
                 max_title_len: None,
                 truncate_title_middle: false,
             },
@@ -2954,6 +2958,7 @@ impl Pane {
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
+            .in_active_pane(is_active_pane)
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {

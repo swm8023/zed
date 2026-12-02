@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use gpui::{AnyElement, IntoElement, Stateful};
+use gpui::{AnyElement, Hsla, IntoElement, Stateful};
 use smallvec::SmallVec;
 
 use crate::prelude::*;
@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    pane_active: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     reserve_start_slot: bool,
@@ -49,6 +50,7 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            pane_active: true,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             reserve_start_slot: true,
@@ -61,6 +63,25 @@ impl Tab {
     pub fn position(mut self, position: TabPosition) -> Self {
         self.position = position;
         self
+    }
+
+    pub fn in_active_pane(mut self, active: bool) -> Self {
+        self.pane_active = active;
+        self
+    }
+
+    pub fn themed_foreground(selected: bool, pane_active: bool, cx: &App) -> Option<Hsla> {
+        let colors = cx.theme().colors();
+        match (pane_active, selected) {
+            (true, true) => colors.tab_active_foreground,
+            (true, false) => colors.tab_inactive_foreground,
+            (false, true) => colors
+                .tab_unfocused_active_foreground
+                .or(colors.tab_active_foreground),
+            (false, false) => colors
+                .tab_unfocused_inactive_foreground
+                .or(colors.tab_inactive_foreground),
+        }
     }
 
     pub fn close_side(mut self, close_side: TabCloseSide) -> Self {
@@ -116,19 +137,35 @@ impl ParentElement for Tab {
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
-            false => (
-                cx.theme().colors().text_muted,
-                cx.theme().colors().tab_inactive_background,
-                cx.theme().colors().ghost_element_hover,
-                cx.theme().colors().ghost_element_active,
-            ),
-            true => (
-                cx.theme().colors().text,
-                cx.theme().colors().tab_active_background,
-                cx.theme().colors().element_hover,
-                cx.theme().colors().element_active,
-            ),
+        let colors = cx.theme().colors();
+        let text_color = Self::themed_foreground(self.selected, self.pane_active, cx).unwrap_or(
+            if self.selected {
+                colors.text
+            } else {
+                colors.text_muted
+            },
+        );
+        let tab_bg = match (self.pane_active, self.selected) {
+            (true, true) => colors.tab_active_background,
+            (true, false) => colors.tab_inactive_background,
+            (false, true) => colors
+                .tab_unfocused_active_background
+                .unwrap_or(colors.tab_active_background),
+            (false, false) => colors
+                .tab_unfocused_inactive_background
+                .unwrap_or(colors.tab_inactive_background),
+        };
+        let hover_background = if self.pane_active {
+            colors.tab_hover_background
+        } else {
+            colors
+                .tab_unfocused_hover_background
+                .or(colors.tab_hover_background)
+        };
+        let active_edge = if self.pane_active {
+            colors.tab_active_border_top
+        } else {
+            colors.tab_unfocused_active_border_top
         };
 
         let (start_slot, end_slot) = {
@@ -153,9 +190,13 @@ impl RenderOnce for Tab {
         };
 
         self.div
+            .relative()
             .h(Tab::container_height(cx))
             .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
+            .border_color(colors.tab_border.unwrap_or(colors.border))
+            .when_some(hover_background, |tab, background| {
+                tab.hover(|style| style.bg(background))
+            })
             .map(|this| match self.position {
                 TabPosition::First => {
                     if self.selected {
@@ -188,6 +229,17 @@ impl RenderOnce for Tab {
                     .children(self.children)
                     .children(end_slot),
             )
+            .when_some(active_edge.filter(|_| self.selected), |tab, color| {
+                tab.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(color),
+                )
+            })
     }
 }
 

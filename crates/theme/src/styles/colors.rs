@@ -127,10 +127,26 @@ pub struct ThemeColors {
     pub tab_bar_background: Hsla,
     pub tab_inactive_background: Hsla,
     pub tab_active_background: Hsla,
+    pub tab_active_foreground: Option<Hsla>,
+    pub tab_inactive_foreground: Option<Hsla>,
+    pub tab_border: Option<Hsla>,
+    pub tab_active_border_top: Option<Hsla>,
+    pub tab_hover_background: Option<Hsla>,
+    pub tab_unfocused_active_background: Option<Hsla>,
+    pub tab_unfocused_inactive_background: Option<Hsla>,
+    pub tab_unfocused_active_foreground: Option<Hsla>,
+    pub tab_unfocused_inactive_foreground: Option<Hsla>,
+    pub tab_unfocused_active_border_top: Option<Hsla>,
+    pub tab_unfocused_hover_background: Option<Hsla>,
     pub search_match_background: Hsla,
     pub search_active_match_background: Hsla,
     pub panel_background: Hsla,
     pub panel_focused_border: Hsla,
+    pub panel_foreground: Option<Hsla>,
+    pub panel_active_selection_background: Option<Hsla>,
+    pub panel_active_selection_foreground: Option<Hsla>,
+    pub panel_inactive_selection_background: Option<Hsla>,
+    pub panel_inactive_selection_foreground: Option<Hsla>,
     pub panel_indent_guide: Hsla,
     pub panel_indent_guide_hover: Hsla,
     pub panel_indent_guide_active: Hsla,
@@ -349,10 +365,26 @@ pub enum ThemeColorField {
     TabBarBackground,
     TabInactiveBackground,
     TabActiveBackground,
+    TabActiveForeground,
+    TabInactiveForeground,
+    TabBorder,
+    TabActiveBorderTop,
+    TabHoverBackground,
+    TabUnfocusedActiveBackground,
+    TabUnfocusedInactiveBackground,
+    TabUnfocusedActiveForeground,
+    TabUnfocusedInactiveForeground,
+    TabUnfocusedActiveBorderTop,
+    TabUnfocusedHoverBackground,
     SearchMatchBackground,
     SearchActiveMatchBackground,
     PanelBackground,
     PanelFocusedBorder,
+    PanelForeground,
+    PanelActiveSelectionBackground,
+    PanelActiveSelectionForeground,
+    PanelInactiveSelectionBackground,
+    PanelInactiveSelectionForeground,
     PanelIndentGuide,
     PanelIndentGuideHover,
     PanelIndentGuideActive,
@@ -474,10 +506,55 @@ impl ThemeColors {
             ThemeColorField::TabBarBackground => self.tab_bar_background,
             ThemeColorField::TabInactiveBackground => self.tab_inactive_background,
             ThemeColorField::TabActiveBackground => self.tab_active_background,
+            ThemeColorField::TabActiveForeground => self.tab_active_foreground.unwrap_or(self.text),
+            ThemeColorField::TabInactiveForeground => {
+                self.tab_inactive_foreground.unwrap_or(self.text_muted)
+            }
+            ThemeColorField::TabBorder => self.tab_border.unwrap_or(self.border),
+            ThemeColorField::TabActiveBorderTop => self
+                .tab_active_border_top
+                .unwrap_or(gpui::transparent_black()),
+            ThemeColorField::TabHoverBackground => self
+                .tab_hover_background
+                .unwrap_or(self.tab_inactive_background),
+            ThemeColorField::TabUnfocusedActiveBackground => self
+                .tab_unfocused_active_background
+                .unwrap_or(self.tab_active_background),
+            ThemeColorField::TabUnfocusedInactiveBackground => self
+                .tab_unfocused_inactive_background
+                .unwrap_or(self.tab_inactive_background),
+            ThemeColorField::TabUnfocusedActiveForeground => self
+                .tab_unfocused_active_foreground
+                .unwrap_or(self.tab_active_foreground.unwrap_or(self.text_muted)),
+            ThemeColorField::TabUnfocusedInactiveForeground => self
+                .tab_unfocused_inactive_foreground
+                .unwrap_or(self.tab_inactive_foreground.unwrap_or(self.text_muted)),
+            ThemeColorField::TabUnfocusedActiveBorderTop => self
+                .tab_unfocused_active_border_top
+                .unwrap_or(gpui::transparent_black()),
+            ThemeColorField::TabUnfocusedHoverBackground => self
+                .tab_unfocused_hover_background
+                .unwrap_or(self.tab_inactive_background),
             ThemeColorField::SearchMatchBackground => self.search_match_background,
             ThemeColorField::SearchActiveMatchBackground => self.search_active_match_background,
             ThemeColorField::PanelBackground => self.panel_background,
             ThemeColorField::PanelFocusedBorder => self.panel_focused_border,
+            ThemeColorField::PanelForeground => self.panel_foreground.unwrap_or(self.text_muted),
+            ThemeColorField::PanelActiveSelectionBackground => self
+                .panel_active_selection_background
+                .unwrap_or(self.element_selected),
+            ThemeColorField::PanelActiveSelectionForeground => {
+                self.panel_active_selection_foreground.unwrap_or(self.text)
+            }
+            ThemeColorField::PanelInactiveSelectionBackground => {
+                self.panel_inactive_selection_background.unwrap_or(
+                    self.panel_active_selection_background
+                        .unwrap_or(self.element_selected),
+                )
+            }
+            ThemeColorField::PanelInactiveSelectionForeground => self
+                .panel_inactive_selection_foreground
+                .unwrap_or(self.panel_active_selection_foreground.unwrap_or(self.text)),
             ThemeColorField::PanelIndentGuide => self.panel_indent_guide,
             ThemeColorField::PanelIndentGuideHover => self.panel_indent_guide_hover,
             ThemeColorField::PanelIndentGuideActive => self.panel_indent_guide_active,

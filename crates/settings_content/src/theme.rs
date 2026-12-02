@@ -754,6 +754,39 @@ pub struct ThemeColorsContent {
     #[serde(rename = "tab.active_background")]
     pub tab_active_background: Option<ThemeColor>,
 
+    #[serde(rename = "tab.active_foreground")]
+    pub tab_active_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "tab.inactive_foreground")]
+    pub tab_inactive_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "tab.border")]
+    pub tab_border: Option<ThemeColor>,
+
+    #[serde(rename = "tab.active_border_top")]
+    pub tab_active_border_top: Option<ThemeColor>,
+
+    #[serde(rename = "tab.hover_background")]
+    pub tab_hover_background: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_active_background")]
+    pub tab_unfocused_active_background: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_inactive_background")]
+    pub tab_unfocused_inactive_background: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_active_foreground")]
+    pub tab_unfocused_active_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_inactive_foreground")]
+    pub tab_unfocused_inactive_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_active_border_top")]
+    pub tab_unfocused_active_border_top: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_hover_background")]
+    pub tab_unfocused_hover_background: Option<ThemeColor>,
+
     #[serde(rename = "search.match_background")]
     pub search_match_background: Option<ThemeColor>,
 
@@ -765,6 +798,21 @@ pub struct ThemeColorsContent {
 
     #[serde(rename = "panel.focused_border")]
     pub panel_focused_border: Option<ThemeColor>,
+
+    #[serde(rename = "panel.foreground")]
+    pub panel_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "panel.active_selection_background")]
+    pub panel_active_selection_background: Option<ThemeColor>,
+
+    #[serde(rename = "panel.active_selection_foreground")]
+    pub panel_active_selection_foreground: Option<ThemeColor>,
+
+    #[serde(rename = "panel.inactive_selection_background")]
+    pub panel_inactive_selection_background: Option<ThemeColor>,
+
+    #[serde(rename = "panel.inactive_selection_foreground")]
+    pub panel_inactive_selection_foreground: Option<ThemeColor>,
 
     #[serde(rename = "panel.indent_guide")]
     pub panel_indent_guide: Option<ThemeColor>,

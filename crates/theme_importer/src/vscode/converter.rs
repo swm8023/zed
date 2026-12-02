@@ -68,6 +68,7 @@ impl VsCodeThemeConverter {
 
     fn convert_status_colors(&self) -> Result<StatusColorsContent> {
         let vscode_colors = &self.theme.colors;
+        let git = &vscode_colors.git_decoration;
 
         let vscode_base_status_colors = StatusColorsContent {
             hint: Some("#969696ff".into()),
@@ -75,20 +76,20 @@ impl VsCodeThemeConverter {
         };
 
         Ok(StatusColorsContent {
-            conflict: vscode_colors
-                .git_decoration
+            conflict: git
                 .conflicting_resource_foreground
                 .as_deref()
                 .map(Into::into),
-            created: vscode_colors
-                .editor_gutter
-                .added_background
+            created: git
+                .added_resource_foreground
                 .as_deref()
+                .or(git.untracked_resource_foreground.as_deref())
+                .or(vscode_colors.editor_gutter.added_background.as_deref())
                 .map(Into::into),
-            deleted: vscode_colors
-                .editor_gutter
-                .deleted_background
+            deleted: git
+                .deleted_resource_foreground
                 .as_deref()
+                .or(vscode_colors.editor_gutter.deleted_background.as_deref())
                 .map(Into::into),
             error: vscode_colors
                 .editor_error
@@ -129,10 +130,10 @@ impl VsCodeThemeConverter {
                 .as_deref()
                 .map(Into::into),
             info_border: vscode_colors.editor_info.border.as_deref().map(Into::into),
-            modified: vscode_colors
-                .editor_gutter
-                .modified_background
+            modified: git
+                .modified_resource_foreground
                 .as_deref()
+                .or(vscode_colors.editor_gutter.modified_background.as_deref())
                 .map(Into::into),
             // renamed: None,
             // success: None,
@@ -157,6 +158,9 @@ impl VsCodeThemeConverter {
 
     fn convert_theme_colors(&self) -> Result<ThemeColorsContent> {
         let vscode_colors = &self.theme.colors;
+        let tab = &vscode_colors.tab;
+        let list = &vscode_colors.list;
+        let gutter = &vscode_colors.editor_gutter;
 
         let vscode_panel_border = vscode_colors.panel.border.clone();
         let vscode_tab_inactive_background = vscode_colors.tab.inactive_background.clone();
@@ -222,6 +226,13 @@ impl VsCodeThemeConverter {
                 .inactive_foreground
                 .as_deref()
                 .map(Into::into),
+            text_disabled: vscode_colors.disabled_foreground.as_deref().map(Into::into),
+            text_placeholder: vscode_colors
+                .input
+                .placeholder_foreground
+                .as_deref()
+                .map(Into::into),
+            icon: vscode_colors.icon.foreground.as_deref().map(Into::into),
             status_bar_background: vscode_colors
                 .status_bar
                 .background
@@ -257,12 +268,77 @@ impl VsCodeThemeConverter {
                 .or(vscode_tab_inactive_background)
                 .as_deref()
                 .map(Into::into),
+            tab_active_foreground: tab.active_foreground.as_deref().map(Into::into),
+            tab_inactive_foreground: tab.inactive_foreground.as_deref().map(Into::into),
+            tab_border: tab.border.as_deref().map(Into::into),
+            tab_active_border_top: tab.active_border_top.as_deref().map(Into::into),
+            tab_hover_background: tab.hover_background.as_deref().map(Into::into),
+            tab_unfocused_active_background: tab
+                .unfocused_active_background
+                .as_deref()
+                .map(Into::into),
+            tab_unfocused_inactive_background: tab
+                .unfocused_inactive_background
+                .as_deref()
+                .map(Into::into),
+            tab_unfocused_active_foreground: tab
+                .unfocused_active_foreground
+                .as_deref()
+                .map(Into::into),
+            tab_unfocused_inactive_foreground: tab
+                .unfocused_inactive_foreground
+                .as_deref()
+                .map(Into::into),
+            tab_unfocused_active_border_top: tab
+                .unfocused_active_border_top
+                .as_deref()
+                .map(Into::into),
+            tab_unfocused_hover_background: tab
+                .unfocused_hover_background
+                .as_deref()
+                .map(Into::into),
             search_match_background: vscode_colors
                 .editor
                 .find_match_background
                 .as_deref()
                 .map(Into::into),
-            panel_background: vscode_colors.panel.background.as_deref().map(Into::into),
+            panel_background: vscode_colors
+                .side_bar
+                .background
+                .as_deref()
+                .or(vscode_colors.panel.background.as_deref())
+                .map(Into::into),
+            panel_focused_border: list.focus_outline.as_deref().map(Into::into),
+            panel_indent_guide: vscode_colors
+                .tree
+                .inactive_indent_guides_stroke
+                .as_deref()
+                .map(Into::into),
+            panel_indent_guide_active: vscode_colors
+                .tree
+                .indent_guides_stroke
+                .as_deref()
+                .map(Into::into),
+            panel_foreground: vscode_colors.side_bar.foreground.as_deref().map(Into::into),
+            panel_active_selection_background: list
+                .active_selection_background
+                .as_deref()
+                .map(Into::into),
+            panel_active_selection_foreground: list
+                .active_selection_foreground
+                .as_deref()
+                .map(Into::into),
+            panel_inactive_selection_background: list
+                .inactive_selection_background
+                .as_deref()
+                .map(Into::into),
+            panel_inactive_selection_foreground: list
+                .inactive_selection_foreground
+                .as_deref()
+                .map(Into::into),
+            version_control_added: gutter.added_background.as_deref().map(Into::into),
+            version_control_deleted: gutter.deleted_background.as_deref().map(Into::into),
+            version_control_modified: gutter.modified_background.as_deref().map(Into::into),
             pane_group_border: vscode_colors.editor_group.border.as_deref().map(Into::into),
             scrollbar_thumb_background: vscode_scrollbar_slider_background
                 .as_deref()
@@ -482,5 +558,44 @@ impl VsCodeThemeConverter {
         }
 
         Ok(highlight_styles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ThemeAppearanceJson;
+    use serde_json::json;
+
+    #[test]
+    fn imports_independent_decoration_and_selection_colors() -> Result<()> {
+        let source = serde_json::from_value(json!({
+            "tokenColors": [],
+            "colors": {
+                "editorGutter.modifiedBackground": "#0078D4",
+                "gitDecoration.modifiedResourceForeground": "#E5BA7D",
+                "list.activeSelectionForeground": "#EDEDED",
+                "list.inactiveSelectionBackground": "#2C2D2E",
+                "tab.activeBackground": "#121314",
+                "tab.activeBorderTop": "#3994BC",
+                "tab.unfocusedActiveBorderTop": "#2B2B2B"
+            }
+        }))?;
+        let metadata = ThemeMetadata {
+            name: "Test".into(),
+            file_name: String::new(),
+            appearance: ThemeAppearanceJson::Dark,
+        };
+        let theme = VsCodeThemeConverter::new(source, metadata, IndexMap::default()).convert()?;
+        let style = serde_json::to_value(theme.style)?;
+
+        assert_eq!(style["modified"], "#E5BA7D");
+        assert_eq!(style["version_control.modified"], "#0078D4");
+        assert_eq!(style["panel.active_selection_foreground"], "#EDEDED");
+        assert_eq!(style["panel.inactive_selection_background"], "#2C2D2E");
+        assert_eq!(style["tab.active_background"], "#121314");
+        assert_eq!(style["tab.active_border_top"], "#3994BC");
+        assert_eq!(style["tab.unfocused_active_border_top"], "#2B2B2B");
+        Ok(())
     }
 }

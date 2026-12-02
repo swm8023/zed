@@ -6127,12 +6127,38 @@ impl ProjectPanel {
             }
         }
 
-        let filename_text_color = details.filename_text_color;
         let diagnostic_severity = details.diagnostic_severity;
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
         let diagnostic_count = details.diagnostic_count;
         let item_colors = get_item_color(is_sticky, cx);
+        let colors = cx.theme().colors();
+        let panel_has_focus = self.contains_focus(window, cx);
+        let (selection_background, selection_foreground) = if panel_has_focus {
+            (
+                colors.panel_active_selection_background,
+                colors.panel_active_selection_foreground,
+            )
+        } else {
+            (
+                colors
+                    .panel_inactive_selection_background
+                    .or(colors.panel_active_selection_background),
+                colors
+                    .panel_inactive_selection_foreground
+                    .or(colors.panel_active_selection_foreground),
+            )
+        };
+        let show_selection = is_marked || (is_active && selection_background.is_some());
+        let filename_text_color = if show_selection && let Some(color) = selection_foreground {
+            Color::from(color)
+        } else if matches!(details.filename_text_color, Color::Default | Color::Muted)
+            && let Some(color) = colors.panel_foreground
+        {
+            Color::from(color)
+        } else {
+            details.filename_text_color
+        };
 
         let canonical_path = details.canonical_path.clone();
         let path_style = self.project.read(cx).path_style(cx);
@@ -6141,14 +6167,14 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
-            item_colors.marked
+        let bg_color = if show_selection {
+            selection_background.unwrap_or(item_colors.marked)
         } else {
             item_colors.default
         };
 
-        let bg_hover_color = if is_marked {
-            item_colors.marked
+        let bg_hover_color = if show_selection {
+            bg_color
         } else {
             item_colors.hover
         };
@@ -6168,7 +6194,7 @@ impl ProjectPanel {
             None
         };
 
-        let show_focused_border = !self.mouse_down && is_active && self.contains_focus(window, cx);
+        let show_focused_border = !self.mouse_down && is_active && panel_has_focus;
 
         let border_color = if show_focused_border {
             match validation_color_and_message {
