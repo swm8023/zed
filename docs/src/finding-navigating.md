@@ -29,9 +29,17 @@ Quickly find any string in your project and open the file with {#kb project_sear
 
 ## Project Search
 
-Search across all files with {#kb pane::DeploySearch}. Type the query in the search field, then press Enter to run the search.
+Open **Search** in the left activity bar or press {#kb pane::DeploySearch}.
+Results appear as you type, grouped by file. Expand a group to see previews and
+click a match to open the file at that location.
 
-Results appear in a [multibuffer](./multibuffers.md), letting you edit matches in place.
+Use the buttons by the search field to match case, match whole words, or use a
+regular expression. Open **Search Details** to include or exclude paths. To
+search one directory, right-click it in Explorer and select **Find in Folder**.
+
+Select **Open in Editor** to use the current search in a
+[multibuffer](./multibuffers.md) and edit or replace matches with surrounding
+context.
 
 ## Go to Definition
 

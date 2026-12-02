@@ -70,6 +70,9 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     }
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
+    fn activity_bar_entry(&self) -> Option<(ui::IconName, &'static str)> {
+        None
+    }
     fn toggle_action(&self) -> Box<dyn Action>;
     fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
         None
@@ -121,6 +124,7 @@ pub trait PanelHandle: Send + Sync {
     fn set_flexible_size(&self, flexible: bool, window: &mut Window, cx: &mut App);
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
+    fn activity_bar_entry(&self, cx: &App) -> Option<(ui::IconName, &'static str)>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -229,6 +233,10 @@ where
 
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str> {
         self.read(cx).icon_tooltip(window, cx)
+    }
+
+    fn activity_bar_entry(&self, cx: &App) -> Option<(ui::IconName, &'static str)> {
+        self.read(cx).activity_bar_entry()
     }
 
     fn toggle_action(&self, _: &Window, cx: &App) -> Box<dyn Action> {
@@ -999,6 +1007,66 @@ impl Dock {
         Some(&entry.panel)
     }
 
+    pub(crate) fn activity_bar(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let mut entries = self
+            .panel_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let (icon, label) = entry.panel.activity_bar_entry(cx)?;
+                entry
+                    .panel
+                    .enabled(cx)
+                    .then_some((index, entry, icon, label))
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_by_key(|(_, entry, _, _)| entry.panel.activation_priority(cx));
+        let buttons = entries.into_iter().map(|(index, entry, icon, label)| {
+            let selected = self.is_open && self.active_panel_index == Some(index);
+            let action = if selected {
+                self.toggle_action()
+            } else {
+                entry.panel.toggle_action(window, cx)
+            };
+            let tooltip_action = action.boxed_clone();
+            let focus_handle = self.panel_button_focus_handle(window, cx);
+            IconButton::new(label, icon)
+                .icon_size(IconSize::Medium)
+                .toggle_state(selected)
+                .tab_index(0isize)
+                .aria_label(label)
+                .tooltip(move |_, cx| Tooltip::for_action(label, &*tooltip_action, cx))
+                .on_click(move |_, window, cx| {
+                    window.focus(&focus_handle, cx);
+                    window.dispatch_action(action.boxed_clone(), cx);
+                })
+        });
+
+        Some(
+            v_flex()
+                .id("activity-bar")
+                .role(gpui::Role::Toolbar)
+                .aria_label("Activity Bar")
+                .items_center()
+                .flex_shrink_0()
+                .h_full()
+                .w(rems(2.5))
+                .gap_1()
+                .py_2()
+                .bg(cx.theme().colors().panel_background)
+                .border_r_1()
+                .border_color(cx.theme().colors().border)
+                .children(buttons),
+        )
+    }
+
     pub fn active_panel(&self) -> Option<&Arc<dyn PanelHandle>> {
         let panel_entry = self.active_panel_entry()?;
         Some(&panel_entry.panel)
@@ -1454,6 +1522,11 @@ impl Render for PanelButtons {
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
+                if dock_position == DockPosition::Left
+                    && entry.panel.activity_bar_entry(cx).is_some()
+                {
+                    return None;
+                }
                 let icon = entry.panel.icon(window, cx)?;
                 let icon_tooltip = entry
                     .panel

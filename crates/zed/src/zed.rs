@@ -697,7 +697,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
         );
 
-        workspace_handle.update(cx, |workspace, cx| {
+        workspace_handle.update_in(cx, |workspace, window, cx| {
+            search::search_panel::SearchPanel::add_to_workspace(workspace, window, cx);
             workspace.finish_dock_restoration(cx);
         })?;
 

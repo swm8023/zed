@@ -528,6 +528,7 @@ pub fn open(
                 .await?;
         workspace.update_in(&mut window_context, |workspace, window, cx| {
             workspace.add_panel(project_panel, window, cx);
+            search::search_panel::SearchPanel::add_to_workspace(workspace, window, cx);
             workspace.add_panel(outline_panel, window, cx);
             workspace.add_panel(git_panel, window, cx);
             workspace.finish_dock_restoration(cx);

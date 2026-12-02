@@ -44,7 +44,7 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
+    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics,
     update_settings_file,
 };
 use smallvec::SmallVec;
@@ -60,7 +60,6 @@ use std::{
 };
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
-use web_time::Instant;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
@@ -73,6 +72,7 @@ use util::{
     paths::{PathExt, PathStyle, compare_paths},
     rel_path::{RelPath, RelPathBuf},
 };
+use web_time::Instant;
 use workspace::{
     DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
     SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
@@ -161,6 +161,7 @@ pub struct ProjectPanel {
     // We keep track of the mouse down state on entries so we don't flash the UI
     // in case a user clicks to open a file.
     mouse_down: bool,
+    hovered: bool,
     hover_expand_task: Option<Task<()>>,
     previous_drag_position: Option<Point<Pixels>>,
     sticky_items_count: usize,
@@ -908,6 +909,7 @@ impl ProjectPanel {
                 diagnostic_summary_update: Task::ready(()),
                 scroll_handle,
                 mouse_down: false,
+                hovered: false,
                 hover_expand_task: None,
                 previous_drag_position: None,
                 sticky_items_count: 0,
@@ -4893,8 +4895,7 @@ impl ProjectPanel {
                     });
                 }
                 let elapsed = now.elapsed();
-                if this.last_reported_update.elapsed() > Duration::from_secs(3600) {
-                }
+                if this.last_reported_update.elapsed() > Duration::from_secs(3600) {}
                 if this.update_visible_entries_task.focus_filename_editor {
                     this.update_visible_entries_task.focus_filename_editor = false;
                     this.filename_editor.update(cx, |editor, cx| {
@@ -6825,6 +6826,7 @@ impl ProjectPanel {
                                 None => this.child(
                                     Label::new(file_name)
                                         .single_line()
+                                        .size(LabelSize::Custom(rems(15. / 16.)))
                                         .color(filename_text_color)
                                         .when(
                                             settings.bold_folder_labels && kind.is_dir(),
@@ -7007,6 +7009,7 @@ impl ProjectPanel {
                         .child(
                             Label::new(component)
                                 .single_line()
+                                .size(LabelSize::Custom(rems(15. / 16.)))
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
                                     this.weight(FontWeight::SEMIBOLD)
@@ -7105,6 +7108,7 @@ impl ProjectPanel {
             .child(
                 Label::new(delimiter.clone())
                     .single_line()
+                    .size(LabelSize::Custom(rems(15. / 16.)))
                     .color(filename_text_color),
             )
     }
@@ -7552,7 +7556,10 @@ impl Render for ProjectPanel {
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
-        let show_indent_guides = panel_settings.indent_guides.show == ShowIndentGuides::Always;
+        use settings::ProjectPanelIndentGuideVisibility::{Always, Never, OnHover};
+        let guides = panel_settings.indent_guides.show;
+        let show_indent_guides = guides != Never;
+        let show_all_indent_guides = guides == Always || guides == OnHover && self.hovered;
         let horizontal_scroll = panel_settings.scrollbar.horizontal_scroll;
         let show_sticky_entries = {
             if panel_settings.sticky_scroll {
@@ -7653,6 +7660,14 @@ impl Render for ProjectPanel {
             h_flex()
                 .id("project-panel")
                 .group("project-panel")
+                .when(guides == OnHover, |panel| {
+                    panel.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.hovered != *hovered {
+                            this.hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                })
                 .when(panel_settings.drag_and_drop, |this| {
                     this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))
                         .on_drag_move(cx.listener(handle_drag_move::<DraggedSelection>))
@@ -7847,6 +7862,10 @@ impl Render for ProjectPanel {
                                                 .indent_guides
                                                 .into_iter()
                                                 .enumerate()
+                                                .filter(|(index, _)| {
+                                                    show_all_indent_guides
+                                                        || Some(*index) == active_indent_guide_index
+                                                })
                                                 .map(|(idx, layout)| {
                                                     let offset = if layout.continues_offscreen {
                                                         px(0.)
@@ -7917,7 +7936,7 @@ impl Render for ProjectPanel {
                                         sticky_entries
                                     },
                                 );
-                                list.with_decoration(if show_indent_guides {
+                                list.with_decoration(if show_all_indent_guides {
                                     sticky_items.with_decoration(
                                         ui::indent_guides(
                                             px(indent_size),
@@ -8300,6 +8319,10 @@ impl Panel for ProjectPanel {
         Some("Project Panel")
     }
 
+    fn activity_bar_entry(&self) -> Option<(IconName, &'static str)> {
+        Some((IconName::FileTree, "Explorer"))
+    }
+
     fn toggle_action(&self) -> Box<dyn Action> {
         Box::new(ToggleFocus)
     }
@@ -8330,6 +8353,8 @@ impl Panel for ProjectPanel {
             cx.defer_in(window, |panel, window, cx| {
                 panel.preload_initial_entry_icons(window, cx);
             });
+        } else {
+            self.hovered = false;
         }
     }
 

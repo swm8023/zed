@@ -7,8 +7,9 @@ description: Navigate workspace files and directories with Zed's project panel. 
 
 The project panel shows a tree view of your workspace's files and directories.
 Toggle it with {#action project_panel::ToggleFocus} ({#kb
-project_panel::ToggleFocus}), or click the **Project Panel** button in the
-status bar.
+project_panel::ToggleFocus}), or click **Explorer** in the left activity bar.
+Click Explorer again to close the sidebar. Switch to **Search** in the same bar
+to find text across the workspace.
 
 ![Project Panel](https://images.zed.dev/docs/project-panel/panel.png)
 
@@ -34,6 +35,15 @@ By default, switching to a file in the editor will automatically highlight it in
 project panel and scroll it into view. This
 [auto-reveal behavior](./reference/all-settings.md#auto-reveal-entries) can be
 disabled with the `project_panel.auto_reveal_entries` setting.
+
+### Indentation
+
+Explorer labels use 15 px at the default UI scale. Set `project_panel.indent_size`
+to change the default 14 px indentation per level.
+
+`project_panel.indent_guides.show` defaults to `on_hover`. Move the pointer into
+the tree to see the guides. The current branch remains marked when the pointer
+leaves. Choose `always` to display all guides or `never` to hide them.
 
 ### Sticky Scroll
 

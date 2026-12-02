@@ -3,9 +3,9 @@ use gpui::Pixels;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
-    DockSide, FolderIndicator, IntoGpui, ProjectPanelEntrySpacing, ProjectPanelSortMode,
-    ProjectPanelSortOrder, ProjectPanelTitleTooltipDelay, RegisterSetting, Settings,
-    ShowDiagnostics, ShowIndentGuides,
+    DockSide, FolderIndicator, IntoGpui, ProjectPanelEntrySpacing,
+    ProjectPanelIndentGuideVisibility, ProjectPanelSortMode, ProjectPanelSortOrder,
+    ProjectPanelTitleTooltipDelay, RegisterSetting, Settings, ShowDiagnostics,
 };
 use ui::scrollbars::{ScrollbarVisibility, ShowScrollbar};
 
@@ -41,7 +41,7 @@ pub struct ProjectPanelSettings {
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct IndentGuidesSettings {
-    pub show: ShowIndentGuides,
+    pub show: ProjectPanelIndentGuideVisibility,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

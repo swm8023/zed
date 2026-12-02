@@ -54,7 +54,10 @@ use ui::{
     CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*,
     utils::SearchInputWidth,
 };
-use util::{ResultExt as _, paths::PathMatcher};
+use util::{
+    ResultExt as _,
+    paths::{PathMatcher, PathStyle},
+};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace, WorkspaceId,
@@ -219,7 +222,14 @@ pub fn init(cx: &mut App) {
                 cx.propagate();
                 return;
             }
-            ProjectSearchView::deploy_search(workspace, action, window, cx);
+            if !action.replace_enabled
+                && let Some(panel) =
+                    workspace.focus_panel::<crate::search_panel::SearchPanel>(window, cx)
+            {
+                panel.update(cx, |panel, cx| panel.apply_config(action, window, cx));
+            } else {
+                ProjectSearchView::deploy_search(workspace, action, window, cx);
+            }
             cx.notify();
         });
         workspace.register_action(move |workspace, action: &NewSearch, window, cx| {
@@ -232,12 +242,28 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(
             move |workspace, action: &zed_actions::search::NewSearchInDirectory, window, cx| {
-                ProjectSearchView::new_search_with_filter(
-                    workspace,
-                    action.directory.clone(),
-                    window,
-                    cx,
-                );
+                if let Some(panel) =
+                    workspace.focus_panel::<crate::search_panel::SearchPanel>(window, cx)
+                {
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_config(
+                            &DeploySearch {
+                                included_files: Some(action.directory.clone()),
+                                excluded_files: Some(String::new()),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                } else {
+                    ProjectSearchView::new_search_with_filter(
+                        workspace,
+                        action.directory.clone(),
+                        window,
+                        cx,
+                    );
+                }
                 cx.notify();
             },
         );
@@ -249,7 +275,17 @@ fn contains_uppercase(str: &str) -> bool {
     str.chars().any(|c| c.is_uppercase())
 }
 
-const SEARCH_ON_TYPE_DEBOUNCE: Duration = Duration::from_millis(250);
+pub(crate) const SEARCH_ON_TYPE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+pub(crate) fn parse_search_paths(text: &str, style: PathStyle) -> anyhow::Result<PathMatcher> {
+    let patterns = split_glob_patterns(text)
+        .into_iter()
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    Ok(PathMatcher::new(&patterns, style)?)
+}
 
 pub struct ProjectSearch {
     pub(crate) project: Entity<Project>,
@@ -1309,6 +1345,21 @@ impl Item for ProjectSearchView {
 }
 
 impl ProjectSearchView {
+    pub(crate) fn open_sidebar_query(
+        workspace: &mut Workspace,
+        config: &DeploySearch,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::existing_or_new_search(workspace, None, config, window, cx);
+        if let Some(view) = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<Self>())
+        {
+            view.update(cx, |view, cx| view.search(SearchMode::Manual, cx));
+        }
+    }
+
     pub fn get_matches(&self, cx: &App) -> Vec<Range<Anchor>> {
         self.entity.read(cx).match_ranges.clone()
     }
@@ -2255,13 +2306,7 @@ impl ProjectSearchView {
 
     fn parse_path_matches(&self, text: String, cx: &App) -> anyhow::Result<PathMatcher> {
         let path_style = self.entity.read(cx).project.read(cx).path_style(cx);
-        let queries = split_glob_patterns(&text)
-            .into_iter()
-            .map(str::trim)
-            .filter(|maybe_glob_str| !maybe_glob_str.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        Ok(PathMatcher::new(&queries, path_style)?)
+        parse_search_paths(&text, path_style)
     }
 
     fn select_match(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {

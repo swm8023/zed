@@ -222,11 +222,17 @@
     },
   },
   {
+    "context": "SearchPanel > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+    },
+  },
+  {
     "context": "ProjectSearchBar",
     "use_key_equivalents": true,
     "bindings": {
       "escape": "project_search::ToggleFocus",
-      "ctrl-shift-f": "search::FocusSearch",
+      "ctrl-shift-f": "pane::DeploySearch",
       "ctrl-shift-h": "search::ToggleReplace",
       "alt-r": "search::ToggleRegex", // vscode
       "ctrl-alt-f": "project_search::OpenTextFinder",
@@ -298,7 +304,7 @@
       "alt-right": "pane::GoForward",
       "f3": "search::SelectNextMatch",
       "shift-f3": "search::SelectPreviousMatch",
-      "ctrl-shift-f": "project_search::ToggleFocus",
+      "ctrl-shift-f": "pane::DeploySearch",
       "shift-alt-h": "search::ToggleReplace",
       "alt-l": "search::ToggleSelection",
       "alt-enter": "search::SelectAllMatches",

@@ -7,7 +7,7 @@ use settings_macros::{MergeFrom, with_fallible_options};
 
 use crate::{
     CenteredPaddingSettings, CommandAliasTarget, DelayMs, DockPosition, DockSide, InactiveOpacity,
-    ShowIndentGuides, ShowScrollbar, serialize_optional_f32_with_two_decimal_places,
+    ShowScrollbar, serialize_optional_f32_with_two_decimal_places,
 };
 
 #[with_fallible_options]
@@ -1106,7 +1106,27 @@ pub struct ProjectPanelScrollbarSettingsContent {
     Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq, Default,
 )]
 pub struct ProjectPanelIndentGuidesSettings {
-    pub show: Option<ShowIndentGuides>,
+    pub show: Option<ProjectPanelIndentGuideVisibility>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPanelIndentGuideVisibility {
+    OnHover,
+    Always,
+    Never,
 }
 
 /// Controls how semantic tokens from language servers are used for syntax highlighting.

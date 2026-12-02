@@ -9507,7 +9507,8 @@ impl Render for Workspace {
                             .bg(colors.background)
                             .relative()
                             .flex_1()
-                            .w_full()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -9884,7 +9885,15 @@ impl Render for Workspace {
                                     }
                                 })
                             }))
-                            .children(self.render_notifications(window, cx)),
+                            .children(self.render_notifications(window, cx))
+                            .map(|content| {
+                                h_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .children(self.left_dock.read(cx).activity_bar(window, cx))
+                                    .child(content)
+                            }),
                     )
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
