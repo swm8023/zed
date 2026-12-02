@@ -7,7 +7,7 @@ use gpui::{Action, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntit
 use project::{Project, ProjectPath, Search, search::SearchResult};
 use settings::Settings as _;
 use text::Point;
-use ui::{IconButtonShape, Tooltip, prelude::*};
+use ui::{IconButtonShape, LabelLike, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     DeploySearch, Workspace,
@@ -20,7 +20,7 @@ use crate::{
     search_bar::render_text_input,
     text_finder::{
         SearchMatch,
-        delegate::{Delegate, render_matched_line},
+        delegate::{Delegate, render_sidebar_match_line},
     },
 };
 
@@ -391,7 +391,7 @@ impl SearchPanel {
                     let point = buffer.offset_to_point(hit.range.start);
                     hit.match_start_byte_column = point.column;
                     hit.line_number = point.row + 1;
-                    let preview = render_matched_line(&hit, cx);
+                    let preview = render_sidebar_match_line(&hit, cx);
                     Some(
                         h_flex()
                             .id(("search-hit", index))
@@ -409,7 +409,12 @@ impl SearchPanel {
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
-                            .child(div().min_w_0().flex_1().truncate().child(preview))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(LabelLike::new().truncate().child(preview)),
+                            )
                             .into_any_element(),
                     )
                 }

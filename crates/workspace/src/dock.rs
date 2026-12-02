@@ -1038,7 +1038,9 @@ impl Dock {
             let tooltip_action = action.boxed_clone();
             let focus_handle = self.panel_button_focus_handle(window, cx);
             IconButton::new(label, icon)
-                .icon_size(IconSize::Medium)
+                .size(ButtonSize::Large)
+                .width(rems(2.5))
+                .icon_size(IconSize::Custom(rems(1.5)))
                 .toggle_state(selected)
                 .tab_index(0isize)
                 .aria_label(label)
@@ -1057,8 +1059,8 @@ impl Dock {
                 .items_center()
                 .flex_shrink_0()
                 .h_full()
-                .w(rems(2.5))
-                .gap_1()
+                .w(rems(3.))
+                .gap_2()
                 .py_2()
                 .bg(cx.theme().colors().panel_background)
                 .border_r_1()

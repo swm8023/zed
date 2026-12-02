@@ -1354,9 +1354,68 @@ fn matched_line_window(
     start..end
 }
 
+struct MatchedLinePreview {
+    text: String,
+    visible_range: Range<usize>,
+    match_range: Range<usize>,
+}
+
+fn matched_line_preview(
+    snapshot: &language::BufferSnapshot,
+    search_match: &SearchMatch,
+) -> MatchedLinePreview {
+    // Render a bounded window around the match, not the whole line,
+    // so a minified single-line file stays cheap.
+    let line_start_abs = search_match
+        .range
+        .start
+        .saturating_sub(search_match.match_start_byte_column as usize);
+    let window = matched_line_window(
+        snapshot,
+        &search_match.range,
+        search_match.match_start_byte_column,
+    );
+    let mut text: String = snapshot.text_for_range(window.clone()).collect();
+
+    // Trim leading indentation only when the window starts at the line start;
+    // a mid-line window already begins on content.
+    let mut visible_range = window;
+    if visible_range.start == line_start_abs {
+        let trim_offset = text.len() - text.trim_start().len();
+        visible_range.start += trim_offset;
+        text.drain(..trim_offset);
+    }
+
+    let match_start = search_match
+        .range
+        .start
+        .clamp(visible_range.start, visible_range.end);
+    let match_end = search_match
+        .range
+        .end
+        .clamp(visible_range.start, visible_range.end);
+    let match_range = match_start - visible_range.start..match_end - visible_range.start;
+
+    MatchedLinePreview {
+        text,
+        visible_range,
+        match_range,
+    }
+}
+
+pub(crate) fn render_sidebar_match_line(search_match: &SearchMatch, cx: &App) -> StyledText {
+    let snapshot = search_match.buffer.read(cx).snapshot();
+    let preview = matched_line_preview(&snapshot, search_match);
+    let highlight = HighlightStyle {
+        background_color: Some(cx.theme().colors().search_match_background),
+        ..Default::default()
+    };
+    StyledText::new(preview.text).with_highlights([(preview.match_range, highlight)])
+}
+
 /// Renders the matched source line with syntax highlighting, overlaying the
 /// search match with a highlighted background and bold weight.
-pub(crate) fn render_matched_line(search_match: &SearchMatch, cx: &App) -> StyledText {
+fn render_matched_line(search_match: &SearchMatch, cx: &App) -> StyledText {
     let settings = ThemeSettings::get_global(cx);
     let text_style = TextStyle {
         color: cx.theme().colors().text,
@@ -1375,30 +1434,7 @@ pub(crate) fn render_matched_line(search_match: &SearchMatch, cx: &App) -> Style
     };
 
     let snapshot = search_match.buffer.read(cx).snapshot();
-
-    // Render a bounded window around the match, not the whole line,
-    // so a minified single-line file stays cheap.
-    let line_start_abs = search_match
-        .range
-        .start
-        .saturating_sub(search_match.match_start_byte_column as usize);
-    let window = matched_line_window(
-        &snapshot,
-        &search_match.range,
-        search_match.match_start_byte_column,
-    );
-    let window_text: String = snapshot.text_for_range(window.clone()).collect();
-
-    // Trim leading indentation only when the window starts at the line start;
-    // a mid-line window already begins on content.
-    let trim_offset = if window.start == line_start_abs {
-        window_text.len() - window_text.trim_start().len()
-    } else {
-        0
-    };
-    let visible_start_abs = window.start + trim_offset;
-    let visible_end_abs = window.end;
-    let line_text = &window_text[trim_offset..];
+    let preview = matched_line_preview(&snapshot, search_match);
 
     // Syntax highlights for the visible (trimmed) portion of the line, with
     // ranges relative to the start of the rendered text.
@@ -1406,7 +1442,7 @@ pub(crate) fn render_matched_line(search_match: &SearchMatch, cx: &App) -> Style
     let mut syntax_highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut current_offset = 0;
     for chunk in snapshot.chunks(
-        visible_start_abs..visible_end_abs,
+        preview.visible_range,
         LanguageAwareStyling {
             tree_sitter: true,
             diagnostics: false,
@@ -1422,24 +1458,11 @@ pub(crate) fn render_matched_line(search_match: &SearchMatch, cx: &App) -> Style
         current_offset += chunk_len;
     }
 
-    // The search match range, clamped to the visible area and made relative to
-    // the start of the rendered text.
-    let match_start = search_match
-        .range
-        .start
-        .clamp(visible_start_abs, visible_end_abs);
-    let match_end = search_match
-        .range
-        .end
-        .clamp(visible_start_abs, visible_end_abs);
-    let match_highlight = (
-        match_start - visible_start_abs..match_end - visible_start_abs,
-        search_match_style,
+    let highlights = gpui::combine_highlights(
+        syntax_highlights,
+        [(preview.match_range, search_match_style)],
     );
-
-    let highlights = gpui::combine_highlights(syntax_highlights, [match_highlight]);
-
-    StyledText::new(line_text.to_string()).with_default_highlights(&text_style, highlights)
+    StyledText::new(preview.text).with_default_highlights(&text_style, highlights)
 }
 
 impl Delegate {
