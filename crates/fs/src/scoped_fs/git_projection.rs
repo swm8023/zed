@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
+use util::ResultExt as _;
 
 const MAX_CONTROL_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -24,6 +25,7 @@ struct ProjectionState {
     source: GitSource,
     fs: Arc<dyn Fs>,
     system_git: PathBuf,
+    host_line_endings: LineEndings,
     current: RwLock<Arc<Snapshot>>,
     refresh_lock: Mutex<()>,
 }
@@ -81,9 +83,12 @@ impl Projection {
         let system_git = dunce::simplified(&system_git).to_owned();
         let initial = Snapshot::new(roots, &source)?;
         fs::write(initial.dot_git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let host_line_endings = LineEndings::read_host(&system_git, &initial)
+            .log_err()
+            .unwrap_or_default();
         fs::write(
             initial.dot_git.join("config"),
-            RepositoryConfig::default().render(),
+            RepositoryConfig::default().render(host_line_endings),
         )?;
         Ok(Arc::new(Self(Arc::new(ProjectionState {
             roots: roots.clone(),
@@ -91,6 +96,7 @@ impl Projection {
             source,
             fs,
             system_git,
+            host_line_endings,
             current: RwLock::new(Arc::new(initial)),
             refresh_lock: Mutex::new(()),
         }))))
@@ -209,12 +215,30 @@ impl ProjectionState {
         }
 
         let config = source.common_dir.join("config");
-        let config = if path_exists(&config)? {
-            RepositoryConfig::parse(&read_control_file(&config, &source.common_dir, &self.fs)?)?
+        let mut config = if path_exists(&config)? {
+            RepositoryConfig::parse(
+                &read_control_file(&config, &source.common_dir, &self.fs)?,
+                false,
+            )?
         } else {
             RepositoryConfig::default()
         };
-        fs::write(next.dot_git.join("config"), config.render())?;
+        if config.uses_worktree_config {
+            let path = source.git_dir.join("config.worktree");
+            if path_exists(&path)? {
+                let worktree_config = RepositoryConfig::parse(
+                    &read_control_file(&path, &source.git_dir, &self.fs)?,
+                    true,
+                )?;
+                config.line_endings = worktree_config
+                    .line_endings
+                    .with_fallback(config.line_endings);
+            }
+        }
+        fs::write(
+            next.dot_git.join("config"),
+            config.render(self.host_line_endings),
+        )?;
 
         for name in ["HEAD", "index"] {
             let path = source.git_dir.join(name);
@@ -673,18 +697,101 @@ fn is_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && is_hex(value)
 }
 
+#[derive(Clone, Copy, Default)]
+struct LineEndings {
+    autocrlf: Option<&'static str>,
+    eol: Option<&'static str>,
+}
+
+impl LineEndings {
+    fn read_host(system_git: &Path, snapshot: &Snapshot) -> Result<Self> {
+        // An empty private Git directory prevents discovery of project configuration.
+        let mut command = util::command::new_std_command(system_git);
+        command
+            .env_clear()
+            .current_dir(snapshot._directory.path())
+            .arg("--no-pager")
+            .arg("--git-dir")
+            .arg(snapshot.dot_git())
+            .args([
+                "config",
+                "--no-includes",
+                "--show-scope",
+                "--null",
+                "--get-regexp",
+                "^core[.](autocrlf|eol)$",
+            ]);
+        for key in [
+            "SystemRoot",
+            "HOME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let output = command.output().context("Reading host Git line endings")?;
+        let mut settings = Self::default();
+        if output.status.code() == Some(1) && output.stdout.is_empty() {
+            return Ok(settings);
+        }
+        ensure!(
+            output.status.success(),
+            "Reading host Git line endings failed: {}",
+            output.status
+        );
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut entries = output.split_terminator('\0');
+        while let Some(scope) = entries.next() {
+            let entry = entries.next().context("Missing scoped Git config entry")?;
+            if matches!(scope, "system" | "global") {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+                if let Some(key) = key.strip_prefix("core.") {
+                    settings.set(key, &value.to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        match (key, value) {
+            ("autocrlf", "true" | "yes" | "on" | "1") => self.autocrlf = Some("true"),
+            ("autocrlf", "false" | "no" | "off" | "0" | "") => self.autocrlf = Some("false"),
+            ("autocrlf", "input") => self.autocrlf = Some("input"),
+            ("eol", "lf") => self.eol = Some("lf"),
+            ("eol", "crlf") => self.eol = Some("crlf"),
+            ("eol", "native") => self.eol = Some("native"),
+            _ => {}
+        }
+    }
+
+    fn with_fallback(self, fallback: Self) -> Self {
+        Self {
+            autocrlf: self.autocrlf.or(fallback.autocrlf),
+            eol: self.eol.or(fallback.eol),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RepositoryConfig {
     sha256: bool,
-    autocrlf: Option<&'static str>,
-    eol: Option<&'static str>,
+    line_endings: LineEndings,
+    uses_worktree_config: bool,
     filemode: Option<&'static str>,
     ignorecase: Option<&'static str>,
     symlinks: Option<&'static str>,
 }
 
 impl RepositoryConfig {
-    fn parse(source: &str) -> Result<Self> {
+    fn parse(source: &str, line_endings_only: bool) -> Result<Self> {
         let mut result = Self::default();
         let mut section = String::new();
         for line in source.lines().map(str::trim) {
@@ -696,6 +803,14 @@ impl RepositoryConfig {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
+                let key = line.split(['#', ';']).next().unwrap_or_default().trim();
+                match (section.as_str(), key.to_ascii_lowercase().as_str()) {
+                    ("core", "autocrlf") => result.line_endings.set("autocrlf", "true"),
+                    ("extensions", "worktreeconfig") if !line_endings_only => {
+                        result.uses_worktree_config = true
+                    }
+                    _ => {}
+                }
                 continue;
             };
             let value = value
@@ -710,24 +825,15 @@ impl RepositoryConfig {
                 "false" | "no" | "off" | "0" => Some("false"),
                 _ => None,
             };
-            match (section.as_str(), key.trim().to_ascii_lowercase().as_str()) {
+            let key = key.trim().to_ascii_lowercase();
+            match (section.as_str(), key.as_str()) {
+                ("core", "autocrlf" | "eol") => result.line_endings.set(&key, &value),
+                _ if line_endings_only => {}
                 ("core", "filemode") => result.filemode = boolean,
                 ("core", "ignorecase") => result.ignorecase = boolean,
                 ("core", "symlinks") => result.symlinks = boolean,
-                ("core", "autocrlf") => {
-                    result.autocrlf = if value == "input" {
-                        Some("input")
-                    } else {
-                        boolean
-                    }
-                }
-                ("core", "eol") => {
-                    result.eol = match value.as_str() {
-                        "lf" => Some("lf"),
-                        "crlf" => Some("crlf"),
-                        "native" => Some("native"),
-                        _ => None,
-                    }
+                ("extensions", "worktreeconfig") => {
+                    result.uses_worktree_config = boolean == Some("true")
                 }
                 ("extensions", "objectformat") => match value.as_str() {
                     "sha1" => result.sha256 = false,
@@ -743,7 +849,8 @@ impl RepositoryConfig {
         Ok(result)
     }
 
-    fn render(&self) -> String {
+    fn render(&self, host_line_endings: LineEndings) -> String {
+        let line_endings = self.line_endings.with_fallback(host_line_endings);
         let mut config = format!(
             "[core]\n\trepositoryformatversion = {}\n\tbare = false\n\tfilemode = {}\n\tignorecase = {}\n",
             u8::from(self.sha256),
@@ -753,8 +860,8 @@ impl RepositoryConfig {
                 .unwrap_or(if cfg!(windows) { "true" } else { "false" }),
         );
         for (key, value) in [
-            ("autocrlf", self.autocrlf),
-            ("eol", self.eol),
+            ("autocrlf", line_endings.autocrlf),
+            ("eol", line_endings.eol),
             ("symlinks", self.symlinks),
         ] {
             if let Some(value) = value {
@@ -845,6 +952,10 @@ mod tests {
         let test = || -> Result<()> {
             let source = tempfile::tempdir()?;
             let common_dir = repository(&source.path().join("main"))?;
+            fs::write(
+                common_dir.join("config"),
+                "[core]\n\tautocrlf = true\n\teol = crlf\n[extensions]\n\tworktreeConfig = true\n",
+            )?;
             let working_dir = source.path().join("linked");
             fs::create_dir(&working_dir)?;
             let dot_git = working_dir.join(".git");
@@ -852,6 +963,10 @@ mod tests {
             fs::create_dir_all(&metadata)?;
             fs::write(metadata.join("commondir"), "../..\n")?;
             fs::write(metadata.join("HEAD"), "ref: refs/heads/linked\n")?;
+            fs::write(
+                metadata.join("config.worktree"),
+                "[core]\n\tautocrlf = false\n[include]\n\tpath = elsewhere\n[extensions]\n\tobjectFormat = unused\n",
+            )?;
             let empty_index = [
                 68, 73, 82, 67, 0, 0, 0, 2, 0, 0, 0, 0, 57, 216, 144, 19, 158, 229, 53, 108, 126,
                 245, 114, 33, 108, 235, 205, 39, 170, 65, 249, 223,
@@ -876,6 +991,10 @@ mod tests {
                 "ref: refs/heads/linked\n"
             );
             assert_eq!(fs::read(snapshot.dot_git().join("index"))?, empty_index);
+            let config = fs::read_to_string(snapshot.dot_git().join("config"))?;
+            assert!(config.contains("autocrlf = false"));
+            assert!(config.contains("eol = crlf"));
+            assert!(!config.contains("elsewhere"));
             assert!(snapshot.dot_git().join("refs/heads/main").is_file());
             assert!(!snapshot.dot_git().join("gitdir").exists());
             assert!(!snapshot.dot_git().join("commondir").exists());

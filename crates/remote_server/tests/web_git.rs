@@ -11,10 +11,20 @@ fn web_git_reads_a_checkout_and_linked_worktree() -> Result<()> {
     let checkout = directory.path().join("checkout");
     let linked = directory.path().join("linked");
     std::fs::create_dir(&checkout)?;
+    std::fs::write(
+        directory.path().join("system.gitconfig"),
+        "[core]\n\tautocrlf = true\n[include]\n\tpath = included.gitconfig\n",
+    )?;
+    std::fs::write(
+        directory.path().join("included.gitconfig"),
+        "[core]\n\tautocrlf = false\n",
+    )?;
+    std::fs::write(directory.path().join("global.gitconfig"), "")?;
 
     git(&checkout, &["init", "--quiet"])?;
     std::fs::write(checkout.join("tracked.txt"), "first\n")?;
-    git(&checkout, &["add", "tracked.txt"])?;
+    std::fs::write(checkout.join("clean-crlf.txt"), "clean\r\nunchanged\r\n")?;
+    git(&checkout, &["add", "tracked.txt", "clean-crlf.txt"])?;
     git(&checkout, &["commit", "--quiet", "-m", "Initial commit"])?;
     std::fs::write(checkout.join("tracked.txt"), "committed\n")?;
     git(&checkout, &["commit", "--quiet", "-am", "Update the file"])?;
@@ -31,18 +41,21 @@ fn web_git_reads_a_checkout_and_linked_worktree() -> Result<()> {
     )?;
     let head = git(&checkout, &["rev-parse", "HEAD"])?;
     let blob = git(&checkout, &["rev-parse", "HEAD:tracked.txt"])?;
+    assert_eq!(
+        git(&checkout, &["show", "HEAD:clean-crlf.txt"])?,
+        "clean\nunchanged"
+    );
 
     for worktree in [&checkout, &linked] {
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("clean-crlf.txt"))?,
+            "clean\r\nunchanged\r\n"
+        );
         std::fs::write(worktree.join("tracked.txt"), "staged\n")?;
         git(worktree, &["add", "tracked.txt"])?;
-        std::fs::write(worktree.join("tracked.txt"), "unstaged\n")?;
+        std::fs::write(worktree.join("tracked.txt"), "unstaged\r\n")?;
         smol::block_on(smol::future::or(
-            verify_git(
-                worktree,
-                &directory.path().join("server-state"),
-                &head,
-                &blob,
-            ),
+            verify_git(worktree, directory.path(), &head, &blob),
             async {
                 smol::Timer::after(Duration::from_secs(45)).await;
                 bail!("Timed out reading Git through Web remote-server for {worktree:?}")
@@ -50,7 +63,7 @@ fn web_git_reads_a_checkout_and_linked_worktree() -> Result<()> {
         ))?;
         assert_eq!(
             std::fs::read_to_string(worktree.join("tracked.txt"))?,
-            "unstaged\n"
+            "unstaged\r\n"
         );
         assert_eq!(git(worktree, &["show", ":tracked.txt"])?, "staged");
     }
@@ -60,6 +73,13 @@ fn web_git_reads_a_checkout_and_linked_worktree() -> Result<()> {
 fn git(worktree: &Path, args: &[&str]) -> Result<String> {
     let output = util::command::new_std_command("git")
         .current_dir(worktree)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .args([
             "-c",
             "user.name=Web Git test",
@@ -68,7 +88,7 @@ fn git(worktree: &Path, args: &[&str]) -> Result<String> {
             "-c",
             "core.hooksPath=.web-git-test-no-hooks",
             "-c",
-            "core.autocrlf=false",
+            "core.autocrlf=true",
             "-c",
             "commit.gpgSign=false",
         ])
@@ -92,13 +112,21 @@ struct WebServer {
 }
 
 impl WebServer {
-    fn open(worktree: &Path, state_path: &Path) -> Result<Self> {
+    fn open(worktree: &Path, fixture_dir: &Path) -> Result<Self> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_remote-server"))
             .arg("web")
             .arg("--workspace-root")
             .arg(worktree)
             .current_dir(worktree)
-            .env("ZED_REMOTE_SERVER_DATA_DIR", state_path)
+            .env(
+                "ZED_REMOTE_SERVER_DATA_DIR",
+                fixture_dir.join("server-state"),
+            )
+            .env("GIT_CONFIG_SYSTEM", fixture_dir.join("system.gitconfig"))
+            .env("GIT_CONFIG_GLOBAL", fixture_dir.join("global.gitconfig"))
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -164,8 +192,8 @@ impl WebServer {
     }
 }
 
-async fn verify_git(worktree: &Path, state_path: &Path, head: &str, blob: &str) -> Result<()> {
-    let mut server = WebServer::open(worktree, state_path)?;
+async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str) -> Result<()> {
+    let mut server = WebServer::open(worktree, fixture_dir)?;
     let project_id = REMOTE_SERVER_PROJECT_ID;
     let response = server
         .request(Payload::AddWorktree(proto::AddWorktree {
@@ -178,14 +206,28 @@ async fn verify_git(worktree: &Path, state_path: &Path, head: &str, blob: &str) 
         bail!("Expected an opened worktree, got {response:?}");
     };
     let repository_id = loop {
-        if let Some(Payload::UpdateRepository(update)) = server.read().await?.payload
-            && update
+        if let Some(Payload::UpdateRepository(update)) = server.read().await?.payload {
+            assert!(
+                !update
+                    .updated_statuses
+                    .iter()
+                    .any(|status| status.repo_path == "clean-crlf.txt"),
+                "A file with only inherited CRLF conversion was reported as changed in {worktree:?}"
+            );
+            let Some(tracked) = update
                 .updated_statuses
                 .iter()
-                .any(|status| status.repo_path == "tracked.txt")
-        {
+                .find(|status| status.repo_path == "tracked.txt")
+            else {
+                continue;
+            };
+            assert_eq!(tracked.unstaged_diff_stat_added, Some(1));
+            assert_eq!(tracked.unstaged_diff_stat_deleted, Some(1));
             assert_eq!(
-                update.head_commit_details.as_ref().map(|commit| commit.sha.as_str()),
+                update
+                    .head_commit_details
+                    .as_ref()
+                    .map(|commit| commit.sha.as_str()),
                 Some(head)
             );
             break update.id;
