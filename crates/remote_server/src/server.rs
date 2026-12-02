@@ -85,6 +85,18 @@ pub enum Commands {
         #[arg(long)]
         identifier: String,
     },
+    #[command(flatten)]
+    Web(WebCommand),
+    Version {
+        #[arg(long)]
+        package: bool,
+    },
+    #[cfg(unix)]
+    Exec,
+}
+
+#[derive(Subcommand)]
+pub enum WebCommand {
     Web {
         #[arg(long)]
         workspace_root: PathBuf,
@@ -93,12 +105,18 @@ pub enum Commands {
     },
     /// Export the appearance settings and assets for a browser workspace.
     WebProfile,
-    Version {
-        #[arg(long)]
-        package: bool,
-    },
-    #[cfg(unix)]
-    Exec,
+}
+
+impl WebCommand {
+    pub fn run(self) -> Result<()> {
+        match self {
+            Self::Web {
+                workspace_root,
+                dependency_root,
+            } => execute_web(workspace_root, dependency_root),
+            Self::WebProfile => web_profile::write(std::io::stdout().lock()),
+        }
+    }
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -123,11 +141,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             identifier,
             reconnect,
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
-        Commands::Web {
-            workspace_root,
-            dependency_root,
-        } => execute_web(workspace_root, dependency_root),
-        Commands::WebProfile => web_profile::write(std::io::stdout().lock()),
+        Commands::Web(command) => command.run(),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         Commands::Version { package } => {
