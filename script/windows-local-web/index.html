@@ -5,11 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zed</title>
 <style>
-html, body { margin: 0; height: 100%; background: #282c33; color: #e1e4eb; }
-#startup { position: fixed; z-index: 1; inset: 0; display: grid; place-items: center; background: #282c33; padding: 2rem; font: 16px system-ui, sans-serif; }
+:root { color-scheme: light dark; background: light-dark(#ffffff, #121314); color: light-dark(#202020, #bfbfbf); }
+:root[data-appearance="light"] { color-scheme: light; }
+:root[data-appearance="dark"] { color-scheme: dark; }
+html, body { margin: 0; height: 100%; }
+#startup { position: fixed; z-index: 1; inset: 0; display: grid; place-items: center; background: light-dark(#ffffff, #121314); padding: 2rem; font: 16px system-ui, sans-serif; }
 #startup[hidden], #save-error[hidden] { display: none; }
-#save-error { position: fixed; z-index: 2; right: 1rem; bottom: 1rem; max-width: 24rem; padding: 0.8rem 1rem; border: 1px solid #987e61; border-radius: 6px; background: #35323a; font: 14px system-ui, sans-serif; }
+#save-error { position: fixed; z-index: 2; right: 1rem; bottom: 1rem; max-width: 24rem; padding: 0.8rem 1rem; border: 1px solid light-dark(#f0f1f2, #2a2b2c); border-radius: 6px; background: light-dark(#fafafd, #191a1b); font: 14px system-ui, sans-serif; }
 </style>
+<script>
+try {
+    const appearance = localStorage.getItem("zed.appearance");
+    if (appearance === "light" || appearance === "dark") {
+        document.documentElement.dataset.appearance = appearance;
+    }
+} catch {}
+</script>
 </head>
 <body>
 <div id="startup" role="status">Connecting to the workspace…</div>
@@ -21,18 +32,6 @@ const workspaceId = new URL(location.href).searchParams.get("wmSession");
 const managed = /^[A-Za-z0-9_-]{43}$/.test(workspaceId || "") && parent !== window;
 const sessionPath = managed ? `/_zed/workspace/${workspaceId}/` : "/";
 const assetBase = managed ? new URL("./", location.href) : new URL("/web/", location.href);
-const builtinThemeFamilies = {
-    ayu: ["Ayu Dark", "Ayu Light", "Ayu Mirage"],
-    gruvbox: [
-        "Gruvbox Dark",
-        "Gruvbox Dark Hard",
-        "Gruvbox Dark Soft",
-        "Gruvbox Light",
-        "Gruvbox Light Hard",
-        "Gruvbox Light Soft",
-    ],
-};
-
 function report(type, detail = {}) {
     if (managed) parent.postMessage({ type, ...detail }, location.origin);
 }
@@ -116,70 +115,6 @@ function encodeBase64(bytes) {
     return btoa(characters);
 }
 
-function decodeBase64UTF8(value) {
-    const bytes = typeof Uint8Array.fromBase64 === "function"
-        ? Uint8Array.fromBase64(value)
-        : Uint8Array.from(atob(value), char => char.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
-}
-
-function selectedThemeNames(settingsText) {
-    if (typeof settingsText !== "string" || !settingsText.trim()) return new Set();
-    let settings;
-    try {
-        settings = JSON.parse(settingsText);
-    } catch {
-        return new Set();
-    }
-    const theme = settings?.theme;
-    const selected = new Set();
-    if (typeof theme === "string" && theme) {
-        selected.add(theme);
-    } else if (theme && typeof theme === "object") {
-        for (const mode of ["light", "dark"]) {
-            if ((theme.mode === mode || (theme.mode !== "light" && theme.mode !== "dark")) &&
-                typeof theme[mode] === "string" && theme[mode]) {
-                selected.add(theme[mode]);
-            }
-        }
-    }
-    return selected;
-}
-
-async function addBuiltinThemes(profile) {
-    const selected = selectedThemeNames(profile?.settings);
-    if (!selected.size) return;
-    if (!profile.assets || typeof profile.assets !== "object") profile.assets = {};
-    for (const [path, payload] of Object.entries(profile.assets)) {
-        if ((!path.startsWith("themes/") && !path.startsWith("builtin-themes/")) || typeof payload !== "string") continue;
-        try {
-            const catalog = JSON.parse(decodeBase64UTF8(payload));
-            for (const variant of catalog?.themes ?? []) {
-                if (typeof variant?.name === "string") selected.delete(variant.name);
-            }
-        } catch {}
-    }
-    if (!selected.size) return;
-
-    const encoder = new TextEncoder();
-    const families = Object.entries(builtinThemeFamilies)
-        .filter(([, variants]) => variants.some(name => selected.has(name)))
-        .map(([family]) => family);
-    await Promise.all(families.map(async family => {
-        const assetPath = `builtin-themes/${family}/${family}.json`;
-        try {
-            const response = await fetch(new URL(assetPath, assetBase));
-            if (!response.ok) return;
-            const catalog = await response.json();
-            const variants = (catalog?.themes ?? []).filter(variant => selected.has(variant?.name));
-            if (variants.length) {
-                const filtered = JSON.stringify({ ...catalog, themes: variants });
-                profile.assets[assetPath] = encodeBase64(encoder.encode(filtered));
-            }
-        } catch {}
-    }));
-}
-
 async function loadProfile() {
     const response = await fetch(sessionPath + "global-config", { headers: { Accept: binaryProfileType } });
     if (!response.ok) throw new Error(await response.text());
@@ -199,12 +134,15 @@ async function loadProfile() {
             if (!Number.isInteger(length) || length < 0 || length > content.length - offset) {
                 throw new Error("The global Zed configuration contains an invalid asset.");
             }
-            profile.assets[path] = encodeBase64(content.subarray(offset, offset + length));
+            if (path.startsWith("fonts/")) {
+                profile.assets[path] = encodeBase64(content.subarray(offset, offset + length));
+            } else {
+                delete profile.assets[path];
+            }
             offset += length;
         }
         if (offset !== content.length) throw new Error("The global Zed configuration has extra data.");
     }
-    await addBuiltinThemes(profile);
     return JSON.stringify(profile);
 }
 

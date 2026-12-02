@@ -1,17 +1,12 @@
 {
   "$schema": "zed://schemas/settings",
-  // The name of the Zed theme to use for the UI.
-  //
-  // `mode` is one of:
-  // - "system": Use the theme that corresponds to the system's appearance
-  // - "light": Use the theme indicated by the "light" field
-  // - "dark": Use the theme indicated by the "dark" field
+  // The built-in theme names. Use the title bar button to set your appearance.
   "theme": {
     "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark",
+    "light": "Light 2026",
+    "dark": "Dark 2026",
   },
-  "icon_theme": "Zed (Default)",
+  "icon_theme": "Seti",
   // The name of a base set of key bindings to use.
   // This setting can take the following values:
   //

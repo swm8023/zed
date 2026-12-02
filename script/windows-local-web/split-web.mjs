@@ -261,9 +261,10 @@ run(optimizer, [primaryPath, "--duplicate-function-elimination", "--merge-simila
 renameSync(optimizedPrimary, primaryPath);
 copyFileSync(join(sourceWeb, "index.html"), join(destinationWeb, "index.html"));
 copyFileSync(join(sourceWeb, "profile.version"), join(destinationWeb, "profile.version"));
+copyFileSync(join(sourceWeb, "appearance-licenses.txt"), join(destinationWeb, "appearance-licenses.txt"));
 const wheelmaker = join(sourceWeb, "wheelmaker.html");
 if (existsSync(wheelmaker)) copyFileSync(wheelmaker, join(destinationWeb, "wheelmaker.html"));
-for (const directory of ["snippets", "builtin-themes"]) {
+for (const directory of ["snippets"]) {
     const path = join(sourceWeb, directory);
     if (existsSync(path)) cpSync(path, join(destinationWeb, directory), { recursive: true });
 }

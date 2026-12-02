@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use assets::Assets;
@@ -6,7 +6,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{App, AssetSource, SharedString};
 use serde::Deserialize;
 use settings::{BaseKeymap, KeymapFile, KeymapFileLoadResult, Settings as _};
-use theme::ThemeRegistry;
 
 const ASSET_PREFIX: &str = "web-global/";
 
@@ -29,6 +28,7 @@ impl GlobalConfig {
         let assets = contents
             .assets
             .into_iter()
+            .filter(|(path, _)| path.starts_with("fonts/"))
             .map(|(path, payload)| {
                 let bytes = STANDARD
                     .decode(payload)
@@ -44,17 +44,9 @@ impl GlobalConfig {
     }
 
     pub fn load_appearance(&self, cx: &mut App) -> Result<()> {
-        let registry = ThemeRegistry::global(cx);
         let mut fonts = Vec::new();
         for (path, bytes) in self.assets.0.iter() {
-            if path.starts_with("themes/") || path.starts_with("builtin-themes/") {
-                theme_settings::load_user_theme(&registry, bytes)
-                    .with_context(|| format!("Loading the global theme {path}"))?;
-            } else if path.starts_with("icon_themes/") {
-                registry
-                    .load_icon_theme(Path::new(path), Path::new(ASSET_PREFIX), bytes.clone())
-                    .with_context(|| format!("Loading the global icon theme {path}"))?;
-            } else if path.starts_with("fonts/") {
+            if path.starts_with("fonts/") {
                 fonts.push(Cow::Owned(bytes.clone()));
             }
         }

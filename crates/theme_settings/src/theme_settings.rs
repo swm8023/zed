@@ -40,6 +40,32 @@ pub use theme::UiDensity;
 
 struct ThemeSettingsProviderImpl;
 
+struct BuiltinAppearance(Option<Appearance>);
+
+impl gpui::Global for BuiltinAppearance {}
+
+/// Apply a manually selected appearance. `None` follows the system appearance.
+pub fn set_builtin_appearance(appearance: Option<Appearance>, cx: &mut App) {
+    if let Some(preference) = cx.try_global::<BuiltinAppearance>()
+        && preference.0 != appearance
+    {
+        cx.set_global(BuiltinAppearance(appearance));
+        cx.set_window_appearance(appearance.map(|appearance| match appearance {
+            Appearance::Light => gpui::WindowAppearance::Light,
+            Appearance::Dark => gpui::WindowAppearance::Dark,
+        }));
+        let theme = configured_theme(cx);
+        let icon_theme = theme::builtin_icon_theme(theme.appearance());
+        cx.set_global(GlobalTheme::new(theme, icon_theme));
+        cx.refresh_windows();
+    }
+}
+
+/// Whether this app instance uses the built-in appearance controls.
+pub fn uses_builtin_appearance(cx: &App) -> bool {
+    cx.try_global::<BuiltinAppearance>().is_some()
+}
+
 impl ThemeSettingsProvider for ThemeSettingsProviderImpl {
     fn ui_font<'a>(&'a self, cx: &'a App) -> &'a Font {
         &ThemeSettings::get_global(cx).ui_font
@@ -67,19 +93,20 @@ impl ThemeSettingsProvider for ThemeSettingsProviderImpl {
 /// This is the full initialization for the application. It calls [`theme::init`]
 /// and then wires up settings observation for theme/font changes.
 pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
-    let load_user_themes = matches!(&themes_to_load, LoadThemes::All(_));
+    let builtin_only = matches!(&themes_to_load, LoadThemes::All(_));
 
     theme::init(themes_to_load, cx);
     theme::set_theme_settings_provider(Box::new(ThemeSettingsProviderImpl), cx);
 
-    if load_user_themes {
+    if builtin_only {
         let registry = ThemeRegistry::global(cx);
         load_bundled_themes(&registry);
+        cx.set_global(BuiltinAppearance(None));
     }
 
     let theme = configured_theme(cx);
-    let icon_theme = configured_icon_theme(cx);
     GlobalTheme::update_theme(cx, theme);
+    let icon_theme = configured_icon_theme(cx);
     GlobalTheme::update_icon_theme(cx, icon_theme);
 
     let settings = ThemeSettings::get_global(cx);
@@ -131,13 +158,15 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             reset_markdown_preview_font_size(cx);
         }
 
-        if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
+        if !builtin_only
+            && (theme_name != prev_theme_name || theme_overrides != prev_theme_overrides)
+        {
             prev_theme_name = theme_name;
             prev_theme_overrides = theme_overrides;
             reload_theme(cx);
         }
 
-        if icon_theme_name != prev_icon_theme_name {
+        if !builtin_only && icon_theme_name != prev_icon_theme_name {
             prev_icon_theme_name = icon_theme_name;
             reload_icon_theme(cx);
         }
@@ -147,8 +176,15 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
 fn configured_theme(cx: &mut App) -> Arc<Theme> {
     let themes = ThemeRegistry::default_global(cx);
-    let theme_settings = ThemeSettings::get_global(cx);
     let system_appearance = SystemAppearance::global(cx);
+    if let Some(preference) = cx.try_global::<BuiltinAppearance>() {
+        let appearance = preference.0.unwrap_or(system_appearance.0);
+        return themes
+            .get(default_theme(appearance))
+            .or_else(|_| themes.get(DEFAULT_DARK_THEME))
+            .expect("the default theme is registered during initialization");
+    }
+    let theme_settings = ThemeSettings::get_global(cx);
 
     let theme_name = theme_settings.theme.name(*system_appearance);
 
@@ -168,6 +204,9 @@ fn configured_theme(cx: &mut App) -> Arc<Theme> {
 
 fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {
     let themes = ThemeRegistry::default_global(cx);
+    if uses_builtin_appearance(cx) {
+        return theme::builtin_icon_theme(GlobalTheme::theme(cx).appearance());
+    }
     let theme_settings = ThemeSettings::get_global(cx);
     let system_appearance = SystemAppearance::global(cx);
 
@@ -444,4 +483,52 @@ pub fn increase_buffer_font_size(cx: &mut App) {
 /// This will be effective until the app is restarted.
 pub fn decrease_buffer_font_size(cx: &mut App) {
     adjust_buffer_font_size(cx, |size| size - px(1.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AssetSource, SharedString};
+    use std::borrow::Cow;
+
+    struct AppearanceAssets;
+
+    impl AssetSource for AppearanceAssets {
+        fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+            Ok((path == "themes/vscode/vscode.json").then(|| {
+                Cow::Borrowed(
+                    include_bytes!("../../../assets/themes/vscode/vscode.json").as_slice(),
+                )
+            }))
+        }
+
+        fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+            Ok(vec!["themes/vscode/vscode.json".into()])
+        }
+    }
+
+    #[gpui::test]
+    fn built_in_appearance_switches_theme_and_icons(cx: &mut App) {
+        ::settings::init(cx);
+        init(LoadThemes::All(Box::new(AppearanceAssets)), cx);
+        assert_eq!(
+            GlobalTheme::theme(cx).appearance(),
+            SystemAppearance::global(cx).0
+        );
+        assert_eq!(ThemeRegistry::global(cx).list().len(), 2);
+
+        set_builtin_appearance(Some(Appearance::Dark), cx);
+        assert_eq!(GlobalTheme::theme(cx).name.as_ref(), "Dark 2026");
+        assert_eq!(GlobalTheme::icon_theme(cx).appearance, Appearance::Dark);
+
+        set_builtin_appearance(Some(Appearance::Light), cx);
+        assert_eq!(GlobalTheme::theme(cx).name.as_ref(), "Light 2026");
+        assert_eq!(GlobalTheme::icon_theme(cx).appearance, Appearance::Light);
+
+        *SystemAppearance::global_mut(cx) = SystemAppearance(Appearance::Dark);
+        reload_theme(cx);
+        reload_icon_theme(cx);
+        assert_eq!(GlobalTheme::theme(cx).appearance(), Appearance::Light);
+        assert_eq!(GlobalTheme::icon_theme(cx).appearance, Appearance::Light);
+    }
 }

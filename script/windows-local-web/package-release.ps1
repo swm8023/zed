@@ -23,6 +23,7 @@ foreach ($path in @(
     (Join-Path $web 'zed_web_workspace_bg.wasm.br')
     (Join-Path $web 'bundle.version')
     (Join-Path $web 'profile.version')
+    (Join-Path $web 'appearance-licenses.txt')
 )) {
     $file = Get-Item -LiteralPath $path
     if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Expected a nonempty build output at $path." }
@@ -41,7 +42,17 @@ $release = (New-Item -ItemType Directory -Path (Join-Path $build 'release')).Ful
 $webArchive = Join-Path $release 'zed-web.zip'
 # WheelMaker's release manifest identifies the server by this asset name.
 $remoteExecutable = Join-Path $release 'remote-server.exe'
-[IO.Compression.ZipFile]::CreateFromDirectory($web, $webArchive)
+$archive = [IO.Compression.ZipFile]::Open($webArchive, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($file in Get-ChildItem -LiteralPath $web -File -Recurse) {
+        $entry = [IO.Path]::GetRelativePath($web, $file.FullName).Replace('\', '/')
+        if (-not $entry.StartsWith('builtin-themes/')) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entry) | Out-Null
+        }
+    }
+} finally {
+    $archive.Dispose()
+}
 Copy-Item -LiteralPath $remoteServer -Destination $remoteExecutable
 
 $artifacts = foreach ($path in $webArchive, $remoteExecutable) {

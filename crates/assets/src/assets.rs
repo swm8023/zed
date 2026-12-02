@@ -16,12 +16,12 @@ util::fs_embed! {
         "fonts/**/*",
         "icons/**/*",
         "images/**/*",
-        "themes/**/*",
+        "themes/vscode/vscode.json",
         "sounds/**/*",
         "prompts/**/*",
         "*.md",
     ],
-    exclude = ["themes/src/*", "*.DS_Store"],
+    exclude = ["icons/seti.json", "*.DS_Store"],
 }
 
 #[cfg(target_family = "wasm")]
@@ -34,9 +34,9 @@ util::fs_embed! {
         "icons/**/*",
         "images/grid.svg",
         "images/zed_logo.svg",
-        "themes/one/one.json",
+        "themes/vscode/vscode.json",
     ],
-    exclude = ["*.DS_Store"],
+    exclude = ["icons/seti.json", "*.DS_Store"],
 }
 
 impl AssetSource for Assets {

@@ -28,6 +28,21 @@ impl FileIcons {
     pub fn get_icon(path: &Path, cx: &App) -> Option<SharedString> {
         let this = Self::get(cx);
 
+        if this.icon_theme.name.as_ref() == theme::DEFAULT_ICON_THEME_NAME {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                let name = name.to_ascii_lowercase();
+                let icon = this.icon_theme.file_stems.get(&name).or_else(|| {
+                    name.match_indices('.').find_map(|(offset, _)| {
+                        this.icon_theme.file_suffixes.get(&name[offset + 1..])
+                    })
+                });
+                if let Some(icon) = icon.and_then(|icon| this.get_icon_for_type(icon, cx)) {
+                    return Some(icon);
+                }
+            }
+            return this.get_icon_for_type("default", cx);
+        }
+
         let get_icon_from_suffix = |suffix: &str| -> Option<SharedString> {
             this.icon_theme
                 .file_stems
@@ -217,27 +232,21 @@ mod tests {
             assert_eq!(icon_only.chevron, None);
             assert_eq!(
                 icon_only.icon,
-                Some("icons/file_icons/folder.svg".into()),
+                Some("icons/folder.svg".into()),
                 "`icon` should draw the folder icon and no chevron"
             );
 
             let chevron_only =
                 FileIcons::get_folder_indicators(FolderIndicator::Chevron, false, &path, cx);
-            assert_eq!(
-                chevron_only.chevron,
-                Some("icons/file_icons/chevron_right.svg".into())
-            );
+            assert_eq!(chevron_only.chevron, Some("icons/chevron_right.svg".into()));
             assert_eq!(
                 chevron_only.icon, None,
                 "`chevron` should draw the chevron and no folder icon"
             );
 
             let both = FileIcons::get_folder_indicators(FolderIndicator::Both, false, &path, cx);
-            assert_eq!(
-                both.chevron,
-                Some("icons/file_icons/chevron_right.svg".into())
-            );
-            assert_eq!(both.icon, Some("icons/file_icons/folder.svg".into()));
+            assert_eq!(both.chevron, Some("icons/chevron_right.svg".into()));
+            assert_eq!(both.icon, Some("icons/folder.svg".into()));
         });
     }
 
@@ -252,21 +261,12 @@ mod tests {
         cx.update(|cx| {
             let collapsed =
                 FileIcons::get_folder_indicators(FolderIndicator::Both, false, &path, cx);
-            assert_eq!(
-                collapsed.chevron,
-                Some("icons/file_icons/chevron_right.svg".into())
-            );
-            assert_eq!(collapsed.icon, Some("icons/file_icons/folder.svg".into()));
+            assert_eq!(collapsed.chevron, Some("icons/chevron_right.svg".into()));
+            assert_eq!(collapsed.icon, Some("icons/folder.svg".into()));
 
             let expanded = FileIcons::get_folder_indicators(FolderIndicator::Both, true, &path, cx);
-            assert_eq!(
-                expanded.chevron,
-                Some("icons/file_icons/chevron_down.svg".into())
-            );
-            assert_eq!(
-                expanded.icon,
-                Some("icons/file_icons/folder_open.svg".into())
-            );
+            assert_eq!(expanded.chevron, Some("icons/chevron_down.svg".into()));
+            assert_eq!(expanded.icon, Some("icons/folder_open.svg".into()));
         });
     }
 
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_suffix_matches_take_precedence_over_prefixes(cx: &mut gpui::TestAppContext) {
+    fn test_seti_matches_names_suffixes_and_appearance(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             theme::init(theme::LoadThemes::JustBase, cx);
         });
@@ -298,15 +298,20 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(
                 FileIcons::get_icon("mod.rs".as_ref(), cx),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/seti/e082#6d8086".into())
             );
             assert_eq!(
                 FileIcons::get_icon("Dockerfile.rs".as_ref(), cx),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/seti/e082#6d8086".into())
             );
             assert_eq!(
                 FileIcons::get_icon("go.mod".as_ref(), cx),
-                Some("icons/file_icons/go.svg".into())
+                Some("icons/seti/e03a#519aba".into())
+            );
+            GlobalTheme::update_icon_theme(cx, theme::builtin_icon_theme(theme::Appearance::Light));
+            assert_eq!(
+                FileIcons::get_icon("MOD.RS".as_ref(), cx),
+                Some("icons/seti/e082#627379".into())
             );
         });
     }

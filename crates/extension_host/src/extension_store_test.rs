@@ -562,7 +562,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "One Dark",
+                theme::DEFAULT_DARK_THEME,
             ]
         );
     });
@@ -658,7 +658,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "One Dark",
+                theme::DEFAULT_DARK_THEME,
             ]
         );
     });
@@ -722,7 +722,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "One Dark",
+                theme::DEFAULT_DARK_THEME,
             ]
         );
 

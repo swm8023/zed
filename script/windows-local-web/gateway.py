@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from collections import deque
 from contextlib import asynccontextmanager, suppress
 from html import escape
 import json
@@ -29,7 +28,7 @@ import uvicorn
 from watchfiles import awatch
 
 from editor_db import EditorDatabase
-from web_profile import BINARY_PROFILE_MEDIA_TYPE, ProfileSnapshot, is_profile_path, read_global_config
+from web_profile import BINARY_PROFILE_MEDIA_TYPE, ProfileSnapshot, is_profile_path
 
 MAX_FRAME = 16 * 1024 * 1024
 SESSION_COOKIE = "zed_local_web_session"
@@ -182,13 +181,8 @@ def app_for(host, web, workspace, binary, state, token, session, *,
         global_config = global_config.resolve(strict=True)
     database = None
     profile = None
-    previous_profiles = deque(maxlen=2)
     profile_lock = asyncio.Lock()
     entry_point = (web / "index.html").read_text(encoding="utf-8")
-    profile_version_file = web / "profile.version"
-    deferred_icons = profile_version_file.is_file()
-    if deferred_icons and profile_version_file.read_text(encoding="ascii").strip() != "1":
-        raise ValueError("Invalid appearance profile version in Web bundle")
     version_file = web / "bundle.version"
     versioned_assets = []
     if version_file.is_file():
@@ -204,14 +198,7 @@ def app_for(host, web, workspace, binary, state, token, session, *,
         nonlocal profile
         async with profile_lock:
             try:
-                updated = await asyncio.to_thread(
-                    ProfileSnapshot.load, global_config, profile, deferred_icons=deferred_icons,
-                    builtin_themes=web / "builtin-themes",
-                )
-                if (profile is not None and profile.icon_revision is not None
-                        and profile.icon_revision != updated.icon_revision):
-                    previous_profiles.append(profile)
-                profile = updated
+                profile = await asyncio.to_thread(ProfileSnapshot.load, global_config, profile)
             except (OSError, ValueError) as error:
                 logging.getLogger(__name__).error("Could not load the global Zed configuration: %s", error)
 
@@ -332,26 +319,6 @@ def app_for(host, web, workspace, binary, state, token, session, *,
             return Response(payload.gzip_body, media_type=payload.media_type, headers=headers)
         return Response(payload.body, media_type=payload.media_type, headers=headers)
 
-    async def global_icon(request):
-        if not authorized(request, session):
-            return PlainTextResponse("Sign in first.", status_code=401)
-        revision = request.path_params["revision"]
-        path = request.path_params["path"]
-        for snapshot in (profile, *previous_profiles):
-            if snapshot is not None and snapshot.icon_revision == revision and path in snapshot.icon_files:
-                body = snapshot.icon_files[path]
-                headers = {
-                    "Cache-Control": "private, max-age=31536000, immutable",
-                    "Content-Disposition": "attachment",
-                    "Vary": "Accept-Encoding, Cookie",
-                }
-                compressed = snapshot.brotli_icon_files.get(path)
-                if compressed is not None and len(compressed) < len(body) and encoding_quality(request.headers, "br") > 0:
-                    body = compressed
-                    headers["Content-Encoding"] = "br"
-                return Response(body, media_type="application/octet-stream", headers=headers)
-        return PlainTextResponse("Icon not found.", status_code=404)
-
     async def sign_in(request):
         if request.method == "GET":
             target = return_path(request.query_params.get("next"))
@@ -397,7 +364,6 @@ def app_for(host, web, workspace, binary, state, token, session, *,
         Route("/workspace", editor),
         Route("/bootstrap", bootstrap),
         Route("/global-config", global_profile),
-        Route("/global-icons/{revision}/{path:path}", global_icon),
         Route("/sql", sql_http, methods=["POST"]),
         WebSocketRoute("/sql-rpc", sql_socket),
         Route("/login", sign_in, methods=["GET", "POST"]),

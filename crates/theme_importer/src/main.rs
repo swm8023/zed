@@ -2,8 +2,8 @@ mod color;
 mod vscode;
 
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
@@ -89,21 +89,25 @@ fn main() -> Result<()> {
 
     let theme_file_path = args.theme_path;
 
-    let mut buffer = Vec::new();
-    match File::open(&theme_file_path).and_then(|mut file| file.read_to_end(&mut buffer)) {
-        Ok(_) => {}
-        Err(err) => {
-            log::info!("Failed to open file at path: {:?}", theme_file_path);
-            return Err(err)?;
-        }
+    let source = load_theme_source(&theme_file_path, &mut Vec::new())?;
+    let appearance = match source.get("type").and_then(serde_json::Value::as_str) {
+        Some("light" | "hcLight") => ThemeAppearanceJson::Light,
+        _ => ThemeAppearanceJson::Dark,
     };
-
-    let vscode_theme: VsCodeTheme = serde_json_lenient::from_slice(&buffer)
+    let player = [
+        ("cursor", "editorCursor.foreground"),
+        ("selection", "editor.selectionBackground"),
+        ("background", "editorCursor.foreground"),
+    ]
+    .into_iter()
+    .filter_map(|(field, key)| Some((field.into(), source.get("colors")?.get(key)?.clone())))
+    .collect::<serde_json::Map<String, serde_json::Value>>();
+    let vscode_theme: VsCodeTheme = serde_json::from_value(source)
         .context(format!("failed to parse theme {theme_file_path:?}"))?;
 
     let theme_metadata = ThemeMetadata {
         name: vscode_theme.name.clone().unwrap_or("".to_string()),
-        appearance: ThemeAppearanceJson::Dark,
+        appearance,
         file_name: "".to_string(),
     };
 
@@ -111,6 +115,9 @@ fn main() -> Result<()> {
 
     let theme = converter.convert()?;
     let mut theme = serde_json::to_value(theme).unwrap();
+    if !player.is_empty() {
+        theme["style"]["players"] = serde_json::json!([player]);
+    }
     theme.as_object_mut().unwrap().insert(
         "$schema".to_string(),
         serde_json::Value::String(ZED_THEME_SCHEMA_URL.to_string()),
@@ -127,4 +134,45 @@ fn main() -> Result<()> {
     log::info!("Done!");
 
     Ok(())
+}
+
+fn load_theme_source(path: &Path, parents: &mut Vec<PathBuf>) -> Result<serde_json::Value> {
+    let path = path.canonicalize()?;
+    anyhow::ensure!(
+        !parents.contains(&path),
+        "Cyclic theme include at {}",
+        path.display()
+    );
+    let bytes = std::fs::read(&path)?;
+    let mut source: serde_json::Value = serde_json_lenient::from_slice(&bytes)
+        .with_context(|| format!("Parsing {}", path.display()))?;
+    if let Some(include) = source.get("include").and_then(serde_json::Value::as_str) {
+        let parent_path = path.with_file_name(include);
+        parents.push(path.clone());
+        let inherited = load_theme_source(&parent_path, parents)?;
+        parents.pop();
+        for key in ["colors", "semanticTokenColors"] {
+            if let Some(mut colors) = inherited
+                .get(key)
+                .and_then(|value| value.as_object())
+                .cloned()
+            {
+                if let Some(local) = source.get(key).and_then(|value| value.as_object()) {
+                    colors.extend(local.clone());
+                }
+                source[key] = serde_json::Value::Object(colors);
+            }
+        }
+        if let Some(mut tokens) = inherited
+            .get("tokenColors")
+            .and_then(|value| value.as_array())
+            .cloned()
+        {
+            if let Some(local) = source.get("tokenColors").and_then(|value| value.as_array()) {
+                tokens.extend(local.clone());
+            }
+            source["tokenColors"] = serde_json::Value::Array(tokens);
+        }
+    }
+    Ok(source)
 }

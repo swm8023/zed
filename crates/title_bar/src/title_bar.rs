@@ -16,13 +16,12 @@ use crate::application_menu::{
     ActivateDirection, ActivateMenuLeft, ActivateMenuRight, OpenApplicationMenu,
 };
 
-
-#[cfg(not(target_family = "wasm"))]
-use gpui::{Element, Focusable};
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Render, Styled, Subscription, WeakEntity, Window, div,
 };
+#[cfg(not(target_family = "wasm"))]
+use gpui::{Element, Focusable};
 use project::{
     Project, git_store::GitStoreEvent, project_settings::ProjectSettings,
     trusted_worktrees::TrustedWorktrees,
@@ -31,7 +30,7 @@ use project::{
 use remote::RemoteConnectionOptions;
 use settings::Settings as _;
 
-use theme::ActiveTheme;
+use theme::{ActiveTheme, Appearance};
 use title_bar_settings::TitleBarSettings;
 #[cfg(not(target_family = "wasm"))]
 use ui::ButtonLike;
@@ -40,9 +39,7 @@ use ui::{
     utils::platform_title_bar_height,
 };
 use util::ResultExt;
-use workspace::{
-    AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
-};
+use workspace::{AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace};
 
 #[cfg(not(target_family = "wasm"))]
 use zed_actions::OpenRemote;
@@ -51,7 +48,76 @@ const MAX_PROJECT_NAME_LENGTH: usize = 40;
 const MAX_BRANCH_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
 
+const APPEARANCE_PREFERENCE: &str = "zed.appearance";
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct SaveAppearance(Option<gpui::Task<()>>);
+
+#[cfg(not(target_family = "wasm"))]
+impl gpui::Global for SaveAppearance {}
+
+fn load_appearance_preference() -> Option<Appearance> {
+    #[cfg(not(target_family = "wasm"))]
+    let value = db::kvp::GlobalKeyValueStore::global()
+        .read_kvp(APPEARANCE_PREFERENCE)
+        .log_err()??;
+    #[cfg(target_family = "wasm")]
+    let value = web_sys::window()?
+        .local_storage()
+        .ok()??
+        .get_item(APPEARANCE_PREFERENCE)
+        .ok()??;
+    match value.as_str() {
+        "light" => Some(Appearance::Light),
+        "dark" => Some(Appearance::Dark),
+        _ => None,
+    }
+}
+
+fn toggle_appearance(_: &zed_actions::theme::ToggleMode, cx: &mut App) {
+    let (appearance, value) = if cx.theme().appearance().is_light() {
+        (Appearance::Dark, "dark")
+    } else {
+        (Appearance::Light, "light")
+    };
+    theme_settings::set_builtin_appearance(Some(appearance), cx);
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let previous_write = cx.global_mut::<SaveAppearance>().0.take();
+        let write = cx.background_spawn(async move {
+            if let Some(previous_write) = previous_write {
+                previous_write.await;
+            }
+            db::kvp::GlobalKeyValueStore::global()
+                .write_kvp(APPEARANCE_PREFERENCE.into(), value.into())
+                .await
+                .log_err();
+        });
+        cx.global_mut::<SaveAppearance>().0 = Some(write);
+    }
+
+    #[cfg(target_family = "wasm")]
+    if let Some(window) = web_sys::window() {
+        window
+            .local_storage()
+            .and_then(|storage| match storage {
+                Some(storage) => storage.set_item(APPEARANCE_PREFERENCE, value),
+                None => Ok(()),
+            })
+            .map_err(|error| anyhow::anyhow!("Saving browser appearance preference: {error:?}"))
+            .log_err();
+    }
+}
+
 pub fn init(cx: &mut App) {
+    if theme_settings::uses_builtin_appearance(cx) {
+        #[cfg(not(target_family = "wasm"))]
+        cx.set_global(SaveAppearance::default());
+        theme_settings::set_builtin_appearance(load_appearance_preference(), cx);
+        cx.on_action(toggle_appearance);
+    }
     platform_title_bar::PlatformTitleBar::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
@@ -353,7 +419,6 @@ impl TitleBar {
             titlebar
         });
 
-
         Self {
             platform_titlebar,
             application_menu,
@@ -435,7 +500,9 @@ impl TitleBar {
         let color = match self.project.read(cx).remote_connection_state(cx)? {
             remote::ConnectionState::Connected => Color::Success,
             remote::ConnectionState::Connecting => Color::Info,
-            remote::ConnectionState::HeartbeatMissed | remote::ConnectionState::Reconnecting => Color::Warning,
+            remote::ConnectionState::HeartbeatMissed | remote::ConnectionState::Reconnecting => {
+                Color::Warning
+            }
             remote::ConnectionState::Disconnected => Color::Error,
         };
         Some(
@@ -586,9 +653,7 @@ impl TitleBar {
         let label = name
             .map(|name| util::truncate_and_trailoff(&name, MAX_PROJECT_NAME_LENGTH))
             .unwrap_or_else(|| "Workspace".to_string());
-        Label::new(label)
-            .size(LabelSize::Small)
-            .truncate()
+        Label::new(label).size(LabelSize::Small).truncate()
     }
 
     #[cfg(not(target_family = "wasm"))]
