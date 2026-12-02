@@ -183,7 +183,45 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 }
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
+#[cfg(target_os = "windows")]
+#[derive(Parser)]
+#[command(name = "Code.exe --server")]
+struct ServerArgs {
+    #[command(subcommand)]
+    command: remote_server::WebCommand,
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_askpass() {
+    match util::get_zed_cli_path() {
+        Ok(path) => askpass::set_askpass_program(path),
+        Err(error) => {
+            eprintln!("Error: {error}");
+            if option_env!("ZED_BUNDLE").is_some() {
+                process::exit(1);
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--server")
+    {
+        let args = ServerArgs::parse_from(std::env::args_os().skip(1));
+        configure_windows_askpass();
+        if let Ok(data_dir) = std::env::var("ZED_REMOTE_SERVER_DATA_DIR") {
+            paths::set_custom_data_dir(&data_dir);
+        }
+        if let Err(error) = args.command.run() {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
     STARTUP_TIME.get_or_init(|| Instant::now());
 
     // If this process was re-executed as a Linux sandbox helper, run that mode
@@ -250,15 +288,7 @@ fn main() {
     };
 
     #[cfg(target_os = "windows")]
-    match util::get_zed_cli_path() {
-        Ok(path) => askpass::set_askpass_program(path),
-        Err(err) => {
-            eprintln!("Error: {}", err);
-            if std::option_env!("ZED_BUNDLE").is_some() {
-                process::exit(1);
-            }
-        }
-    }
+    configure_windows_askpass();
 
     let file_errors = init_paths();
     if !file_errors.is_empty() {

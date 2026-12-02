@@ -11,10 +11,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $web = Join-Path $build 'web'
-$remoteServer = Join-Path $build 'cargo/release-fast/code-server.exe'
+$runtime = Join-Path $build 'windows'
+$code = Join-Path $runtime 'Code.exe'
+
+foreach ($component in $web, $runtime) {
+    $componentSource = Get-Content -LiteralPath (Join-Path $component 'source-commit.txt') -Raw
+    if ($componentSource.Trim() -cne $SourceCommit) { throw "Zed build output at $component has a different source commit." }
+}
 
 foreach ($path in @(
-    $remoteServer
+    $code
+    (Join-Path $runtime 'bin/zed.exe')
+    (Join-Path $runtime 'amd_ags_x64.dll')
+    (Join-Path $runtime 'conpty.dll')
+    (Join-Path $runtime 'x64/OpenConsole.exe')
     (Join-Path $web 'index.html')
     (Join-Path $web 'wheelmaker.html')
     (Join-Path $web 'workspace_state.js')
@@ -29,33 +39,60 @@ foreach ($path in @(
     if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Expected a nonempty build output at $path." }
 }
 
-$remoteHelp = & $remoteServer web --help
-if ($LASTEXITCODE -or ($remoteHelp -join "`n") -notmatch '--workspace-root') {
-    throw 'The Windows remote-server is missing the managed Web workspace command.'
+function Invoke-ZedServer([string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($code)
+    $start.WorkingDirectory = $runtime
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.Environment['ZED_REMOTE_SERVER_DATA_DIR'] = Join-Path $build 'smoke-data'
+    $start.ArgumentList.Add('--server')
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $diagnostics = $process.StandardError.ReadToEndAsync()
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(45000)) {
+            $process.Kill($true)
+            throw 'The Zed server smoke check timed out.'
+        }
+        if ($process.ExitCode -ne 0) { throw "The Zed server smoke check failed ($($process.ExitCode))." }
+        $diagnostics.GetAwaiter().GetResult() | Out-Null
+        return $output.GetAwaiter().GetResult()
+    } finally {
+        $process.Dispose()
+    }
 }
-$profileHelp = & $remoteServer web-profile --help
-if ($LASTEXITCODE -or ($profileHelp -join "`n") -notmatch 'Usage:.*web-profile') {
-    throw 'The Windows remote-server is missing the Web appearance exporter.'
+
+if ((Invoke-ZedServer @('web', '--help')) -notmatch '--workspace-root') {
+    throw 'Code.exe is missing the managed Web workspace command.'
+}
+if ((ConvertFrom-Json -InputObject (Invoke-ZedServer @('web-profile')) -AsHashtable) -isnot [System.Collections.IDictionary]) {
+    throw 'Code.exe did not return a Web appearance profile.'
 }
 
 $release = (New-Item -ItemType Directory -Path (Join-Path $build 'release')).FullName
 $webArchive = Join-Path $release 'zed-web.zip'
-# WheelMaker's release manifest identifies the server by this asset name.
-$remoteExecutable = Join-Path $release 'remote-server.exe'
-$archive = [IO.Compression.ZipFile]::Open($webArchive, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($file in Get-ChildItem -LiteralPath $web -File -Recurse) {
-        $entry = [IO.Path]::GetRelativePath($web, $file.FullName).Replace('\', '/')
-        if (-not $entry.StartsWith('builtin-themes/')) {
+$windowsArchive = Join-Path $release 'zed-windows-x64.zip'
+function Write-ZedArchive($Directory, $Destination, [switch]$Web) {
+    $archive = [IO.Compression.ZipFile]::Open($Destination, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($file in Get-ChildItem -LiteralPath $Directory -File -Recurse) {
+            $entry = [IO.Path]::GetRelativePath($Directory, $file.FullName).Replace('\', '/')
+            if ($entry -eq 'source-commit.txt' -or ($Web -and $entry.StartsWith('builtin-themes/'))) { continue }
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entry) | Out-Null
         }
+    } finally {
+        $archive.Dispose()
     }
-} finally {
-    $archive.Dispose()
 }
-Copy-Item -LiteralPath $remoteServer -Destination $remoteExecutable
+Write-ZedArchive $web $webArchive -Web
+Write-ZedArchive $runtime $windowsArchive
 
-$artifacts = foreach ($path in $webArchive, $remoteExecutable) {
+$artifacts = foreach ($path in $webArchive, $windowsArchive) {
     $file = Get-Item -LiteralPath $path
     [ordered]@{
         name = $file.Name
@@ -65,7 +102,7 @@ $artifacts = foreach ($path in $webArchive, $remoteExecutable) {
 }
 
 [ordered]@{
-    schemaVersion = 1
+    schemaVersion = 2
     sourceCommit = $SourceCommit
     artifacts = @($artifacts)
 } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $release 'manifest.json') -Encoding utf8NoBOM
