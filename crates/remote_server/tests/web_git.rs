@@ -113,7 +113,7 @@ struct WebServer {
 
 impl WebServer {
     fn open(worktree: &Path, fixture_dir: &Path) -> Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_remote-server"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_code-server"))
             .arg("web")
             .arg("--workspace-root")
             .arg(worktree)

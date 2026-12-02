@@ -4,7 +4,7 @@
 Updates the current Scoop Zed installation from a local build and reopens its local project directories.
 
 .PARAMETER BuildDirectory
-Directory containing zed.exe and cli.exe (or an extracted bundle containing bin\zed.exe).
+Directory containing Code.exe and cli.exe (or an extracted bundle containing bin\zed.exe).
 
 .PARAMETER ProjectPath
 Directories to reopen instead of reading the current release channel's Zed session.
@@ -142,7 +142,8 @@ ORDER BY timestamp DESC, workspace_id
 }
 
 function Get-InstalledProcesses([string[]]$Executables) {
-    Get-Process -Name Zed -ErrorAction SilentlyContinue |
+    $names = $Executables | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) } | Select-Object -Unique
+    Get-Process -Name $names -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -in $Executables }
 }
 
@@ -194,10 +195,16 @@ $installation = $current.ResolveLinkTarget($true)
 if (-not $installation -or $installation.Parent.FullName -ne $current.Parent.FullName) {
     throw "Expected a Scoop version junction at $($current.FullName)."
 }
-$installedEditor = Join-Path $installation.FullName 'Zed.exe'
+$installedEditor = Join-Path $installation.FullName 'Code.exe'
+if (-not (Test-Path -LiteralPath $installedEditor -PathType Leaf)) {
+    $installedEditor = Join-Path $installation.FullName 'Zed.exe'
+}
 $installedCli = Join-Path $installation.FullName 'bin/zed.exe'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
-$builtEditor = Join-Path $build 'zed.exe'
+$builtEditor = Join-Path $build 'Code.exe'
+if (-not (Test-Path -LiteralPath $builtEditor -PathType Leaf)) {
+    $builtEditor = Join-Path $build 'zed.exe'
+}
 $builtCli = Join-Path $build 'cli.exe'
 if (-not (Test-Path -LiteralPath $builtCli -PathType Leaf)) {
     $builtCli = Join-Path $build 'bin/zed.exe'
@@ -213,7 +220,8 @@ if ((Get-PeMachine $builtEditor) -ne $machine -or (Get-PeMachine $builtCli) -ne 
     throw 'The new GUI and CLI must match the installed Zed architecture.'
 }
 
-$files = [ordered]@{'Zed.exe' = $builtEditor; 'bin/zed.exe' = $builtCli}
+$editorName = [IO.Path]::GetFileName($installedEditor)
+$files = [ordered]@{$editorName = $builtEditor; 'bin/zed.exe' = $builtCli}
 $architecture = switch ($machine) {
     0x8664 { 'x64' }
     0xaa64 { 'arm64' }
@@ -280,7 +288,7 @@ try {
     }
 
     $backup = Join-Path $ScoopRoot "persist/zed-local-update/$(Get-Date -Format 'yyyyMMdd-HHmmss')-$updateId"
-    $executables = @($installedEditor, (Join-Path $current.FullName 'Zed.exe'))
+    $executables = @($installedEditor, (Join-Path $current.FullName $editorName))
     $replaced = [Collections.Generic.List[object]]::new()
     $wasRunning = [bool]@(Get-InstalledProcesses $executables).Count
     try {

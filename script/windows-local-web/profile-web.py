@@ -176,7 +176,7 @@ async def measure(build, web, scratch, browser, profile, max_bytes, software):
         "session": {"trust_all_worktrees": True, "restore_unsaved_buffers": False},
     }), encoding="utf-8")
     session = secrets.token_urlsafe(32)
-    binary = build / "cargo/release-fast/remote-server.exe"
+    binary = build / "cargo/release-fast/code-server.exe"
     certificate, key, spki = loopback_certificate(scratch)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

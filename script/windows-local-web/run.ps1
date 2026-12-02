@@ -25,7 +25,7 @@ if (-not $StateDirectory) {
     $StateDirectory = Join-Path ([IO.Path]::GetTempPath()) "zed-web-$Port"
 }
 $web = Join-Path $OutputDirectory 'web'
-$server = Join-Path $OutputDirectory 'cargo/release-fast/remote-server.exe'
+$server = Join-Path $OutputDirectory 'cargo/release-fast/code-server.exe'
 if (-not (Test-Path (Join-Path $web 'zed_web_workspace_bg.wasm') -PathType Leaf) -or
     -not (Test-Path $server -PathType Leaf)) {
     throw 'Run build.ps1 to create the browser and Windows remote-server artifacts.'

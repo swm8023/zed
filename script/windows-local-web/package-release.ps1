@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $web = Join-Path $build 'web'
-$remoteServer = Join-Path $build 'cargo/release-fast/remote-server.exe'
+$remoteServer = Join-Path $build 'cargo/release-fast/code-server.exe'
 
 foreach ($path in @(
     $remoteServer
@@ -39,6 +39,7 @@ if ($LASTEXITCODE -or ($profileHelp -join "`n") -notmatch 'Usage:.*web-profile')
 
 $release = (New-Item -ItemType Directory -Path (Join-Path $build 'release')).FullName
 $webArchive = Join-Path $release 'zed-web.zip'
+# WheelMaker's release manifest identifies the server by this asset name.
 $remoteExecutable = Join-Path $release 'remote-server.exe'
 [IO.Compression.ZipFile]::CreateFromDirectory($web, $webArchive)
 Copy-Item -LiteralPath $remoteServer -Destination $remoteExecutable

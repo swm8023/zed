@@ -16,7 +16,7 @@ const destinationWeb = join(destination, "web");
 const moduleName = "zed_web_workspace_bg.wasm";
 const glueName = "zed_web_workspace.js";
 const primaryPath = join(destinationWeb, moduleName);
-const nativeServerPath = join("cargo", "release-fast", "remote-server.exe");
+const nativeServerPath = join("cargo", "release-fast", "code-server.exe");
 const optimizer = join(dirname(splitter), `wasm-opt${extname(splitter)}`);
 
 function run(binary, args, capture = false) {

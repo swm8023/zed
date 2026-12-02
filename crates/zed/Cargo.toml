@@ -6,7 +6,7 @@ version = "1.29.3"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 authors = ["Zed Team <hi@zed.dev>"]
-default-run = "zed"
+default-run = "Code"
 
 [lints]
 workspace = true
@@ -46,7 +46,7 @@ visual-tests = [
 ]
 
 [[bin]]
-name = "zed"
+name = "Code"
 path = "src/main.rs"
 
 [[bin]]

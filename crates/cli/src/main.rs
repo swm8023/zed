@@ -853,9 +853,13 @@ mod linux {
                 let dir = cli.parent().context("no parent path for cli")?;
 
                 // libexec is the standard, lib/zed is for Arch (and other non-libexec distros),
-                // ./zed is for the target directory in development builds.
-                let possible_locations =
-                    ["../libexec/zed-editor", "../lib/zed/zed-editor", "./zed"];
+                // The current and previous build names also support running from the target directory.
+                let possible_locations = [
+                    "../libexec/zed-editor",
+                    "../lib/zed/zed-editor",
+                    "./Code",
+                    "./zed",
+                ];
                 possible_locations
                     .iter()
                     .find_map(|p| dir.join(p).canonicalize().ok().filter(|path| path != &cli))
@@ -1220,9 +1224,13 @@ mod windows {
                 let cli = std::env::current_exe()?;
                 let dir = cli.parent().context("no parent path for cli")?;
 
-                // ../Zed.exe is the standard, lib/zed is for MSYS2, ./zed.exe is for the target
-                // directory in development builds.
-                let possible_locations = ["../Zed.exe", "../lib/zed/zed-editor.exe", "./zed.exe"];
+                let possible_locations = [
+                    "../Code.exe",
+                    "../Zed.exe",
+                    "../lib/zed/zed-editor.exe",
+                    "./Code.exe",
+                    "./zed.exe",
+                ];
                 possible_locations
                     .iter()
                     .find_map(|p| dir.join(p).canonicalize().ok().filter(|path| path != &cli))
@@ -1266,6 +1274,8 @@ mod mac_os {
     struct InfoPlist {
         #[serde(rename = "CFBundleShortVersionString")]
         bundle_short_version_string: String,
+        #[serde(rename = "CFBundleExecutable")]
+        bundle_executable: Option<String>,
     }
 
     enum Bundle {
@@ -1397,12 +1407,7 @@ mod mac_os {
             ipc_url: String,
             user_data_dir: Option<&str>,
         ) -> io::Result<ExitStatus> {
-            let path = match self {
-                Bundle::App { app_bundle, .. } => app_bundle.join("Contents/MacOS/zed"),
-                Bundle::LocalPath { executable, .. } => executable.clone(),
-            };
-
-            let mut cmd = std::process::Command::new(path);
+            let mut cmd = std::process::Command::new(InstalledApp::path(self));
             cmd.arg(ipc_url);
             if let Some(dir) = user_data_dir {
                 cmd.arg("--user-data-dir").arg(dir);
@@ -1412,7 +1417,9 @@ mod mac_os {
 
         fn path(&self) -> PathBuf {
             match self {
-                Bundle::App { app_bundle, .. } => app_bundle.join("Contents/MacOS/zed"),
+                Bundle::App { app_bundle, plist } => app_bundle
+                    .join("Contents/MacOS")
+                    .join(plist.bundle_executable.as_deref().unwrap_or("zed")),
                 Bundle::LocalPath { executable, .. } => executable.clone(),
             }
         }

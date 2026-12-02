@@ -114,9 +114,9 @@ function GenerateLicenses {
 
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
-    # Build zed.exe, cli.exe
+    # Build Code.exe and cli.exe
     cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --target $target
-    Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
+    Copy-Item -Path ".\$CargoOutDir\Code.exe" -Destination "$innoDir\Code.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     # Build explorer_command_injector.dll
     switch ($channel) {
@@ -138,7 +138,7 @@ function BuildRemoteServer {
     cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
 
     # SSH clients expect remote_server.exe inside the archive.
-    Copy-Item -Path ".\$CargoOutDir\remote-server.exe" -Destination "$innoDir\remote_server.exe" -Force
+    Copy-Item -Path ".\$CargoOutDir\code-server.exe" -Destination "$innoDir\remote_server.exe" -Force
     $remoteServerSrc = (Resolve-Path "$innoDir\remote_server.exe").Path
 
     if ($canCodeSign) {
@@ -156,10 +156,10 @@ function BuildRemoteServer {
 
 function ZipZedAndItsFriendsDebug {
     $items = @(
-        ".\$CargoOutDir\zed.pdb",
+        ".\$CargoOutDir\Code.pdb",
         ".\$CargoOutDir\cli.pdb",
         ".\$CargoOutDir\explorer_command_injector.pdb",
-        ".\$CargoOutDir\remote_server.pdb"
+        ".\$CargoOutDir\code_server.pdb"
     )
 
     Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
@@ -217,7 +217,7 @@ function SignZedAndItsFriends {
         return
     }
 
-    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
+    $files = "$innoDir\Code.exe,$innoDir\cli.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
     & "$innoDir\sign.ps1" $files
 }
 
@@ -270,7 +270,6 @@ function BuildInstaller {
             $appSetupName = "Zed-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
             $appMutex = "Zed-Stable-Instance-Mutex"
-            $appExeName = "Zed"
             $regValueName = "Zed"
             $appUserId = "ZedIndustries.Zed"
             $appShellNameShort = "Z&ed"
@@ -284,7 +283,6 @@ function BuildInstaller {
             $appSetupName = "Zed-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
             $appMutex = "Zed-Preview-Instance-Mutex"
-            $appExeName = "Zed"
             $regValueName = "ZedPreview"
             $appUserId = "ZedIndustries.Zed.Preview"
             $appShellNameShort = "Z&ed Preview"
@@ -298,7 +296,6 @@ function BuildInstaller {
             $appSetupName = "Zed-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
             $appMutex = "Zed-Nightly-Instance-Mutex"
-            $appExeName = "Zed"
             $regValueName = "ZedNightly"
             $appUserId = "ZedIndustries.Zed.Nightly"
             $appShellNameShort = "Z&ed Editor Nightly"
@@ -312,7 +309,6 @@ function BuildInstaller {
             $appSetupName = "Zed-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
             $appMutex = "Zed-Dev-Instance-Mutex"
-            $appExeName = "Zed"
             $regValueName = "ZedDev"
             $appUserId = "ZedIndustries.Zed.Dev"
             $appShellNameShort = "Z&ed Dev"
@@ -338,7 +334,7 @@ function BuildInstaller {
         "AppDisplayName" = $appDisplayName
         "RegValueName"   = $regValueName
         "AppMutex"       = $appMutex
-        "AppExeName"     = $appExeName
+        "AppExeName"     = "Code"
         "ResourcesDir"   = "$innoDir"
         "ShellNameShort" = $appShellNameShort
         "AppUserId"      = $appUserId
