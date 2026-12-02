@@ -1,4 +1,4 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
+use crate::{commit_view::CommitView, create_tag_at_commit, git_panel::WEB_GIT_READ_ONLY};
 use git::Oid;
 use gpui::{Action, ClipboardItem, Entity, FocusHandle, SharedString, WeakEntity, Window, actions};
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
@@ -46,11 +46,15 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
-    let git_tasks = git_context_menu_tasks(
-        git_task_context(&repository, sha, ref_name.as_deref(), cx),
-        &workspace,
-        cx,
-    );
+    let git_tasks = if WEB_GIT_READ_ONLY {
+        Vec::new()
+    } else {
+        git_context_menu_tasks(
+            git_task_context(&repository, sha, ref_name.as_deref(), cx),
+            &workspace,
+            cx,
+        )
+    };
     let header = match &ref_name {
         Some(ref_name) => format!("Ref {ref_name}"),
         None => format!("Commit {sha_short}"),
@@ -129,31 +133,37 @@ pub(crate) fn commit_context_menu(
                     }
                 })
             })
-            .entry("Create Tag…", None, {
-                let repository = repository.clone();
-                let workspace = workspace.clone();
-                move |window, cx| {
-                    let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade) else {
-                        return;
-                    };
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            create_tag_at_commit(sha, false, repository, workspace, window, cx);
-                        })
-                        .log_err();
-                }
-            })
-            .when(source == CommitContextMenuSource::GitPanel, |menu| {
-                menu.entry("Show in Git Graph", None, move |window, cx| {
-                    window.dispatch_action(
-                        Box::new(crate::git_graph::OpenAtCommit {
-                            sha: sha.to_string(),
-                        }),
-                        cx,
-                    );
+            .when(!WEB_GIT_READ_ONLY, |menu| {
+                menu.entry("Create Tag…", None, {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade)
+                        else {
+                            return;
+                        };
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                create_tag_at_commit(sha, false, repository, workspace, window, cx);
+                            })
+                            .log_err();
+                    }
                 })
             })
-            .map(|mut menu| {
+            .when(
+                !WEB_GIT_READ_ONLY && source == CommitContextMenuSource::GitPanel,
+                |menu| {
+                    menu.entry("Show in Git Graph", None, move |window, cx| {
+                        window.dispatch_action(
+                            Box::new(crate::git_graph::OpenAtCommit {
+                                sha: sha.to_string(),
+                            }),
+                            cx,
+                        );
+                    })
+                },
+            )
+            .when(!WEB_GIT_READ_ONLY, |mut menu| {
                 menu = menu.separator().header("Custom Commands");
 
                 if git_tasks.is_empty() {

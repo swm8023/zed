@@ -704,7 +704,11 @@ fn start_web_stdio(cx: &mut App) -> AnyProtoClient {
                             | Payload::GetReferences(_)
                             | Payload::GetDocumentHighlights(_)
                     )
-                ) {
+                ) || message
+                    .payload
+                    .as_ref()
+                    .is_some_and(web_git_request_allowed)
+                {
                     incoming_tx
                         .unbounded_send(message)
                         .context("Workspace disconnected")?;
@@ -751,6 +755,30 @@ fn start_web_stdio(cx: &mut App) -> AnyProtoClient {
     RemoteClient::proto_client_from_channels(incoming_rx, outgoing_tx, cx, "web-server", false)
 }
 
+fn web_git_request_allowed(payload: &proto::envelope::Payload) -> bool {
+    use proto::{envelope::Payload, git_log_source::Source};
+
+    let is_full_oid = |oid: &str| {
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|digit| digit.is_ascii_hexdigit())
+    };
+    match payload {
+        Payload::OpenUncommittedDiff(_) | Payload::OpenUnstagedDiff(_) => true,
+        Payload::GitShow(request) => is_full_oid(&request.commit),
+        Payload::LoadCommitDiff(request) => is_full_oid(&request.commit),
+        Payload::GetCommitData(request) => {
+            (1..=64).contains(&request.shas.len())
+                && request.shas.iter().all(|sha| is_full_oid(sha))
+        }
+        Payload::GetInitialGraphData(request) => {
+            matches!(
+                request.log_source.as_ref().and_then(|source| source.source.as_ref()),
+                Some(Source::Sha(sha)) if is_full_oid(sha)
+            )
+        }
+        _ => false,
+    }
+}
+
 fn run_application(
     app: gpui::Application,
     startup_time: Instant,
@@ -760,7 +788,12 @@ fn run_application(
     let fs = RealFs::new(None, app.background_executor().clone());
     let browser_workspace = scope.is_some();
     let workspace_fs: Arc<dyn Fs> = if let Some((root, dependencies)) = scope {
-        fs::ScopedFs::new(fs.clone(), &root, &dependencies)?
+        fs::ScopedFs::new(
+            fs.clone(),
+            &root,
+            &dependencies,
+            app.background_executor().clone(),
+        )?
     } else {
         fs.clone()
     };
@@ -1497,6 +1530,77 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_git_requests_allow_changes_and_history_reads() {
+        use proto::{envelope::Payload, git_log_source::Source};
+
+        let sha = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let requests = [
+            Payload::OpenUncommittedDiff(proto::OpenUncommittedDiff::default()),
+            Payload::OpenUnstagedDiff(proto::OpenUnstagedDiff::default()),
+            Payload::GetInitialGraphData(proto::GetInitialGraphData {
+                log_source: Some(proto::GitLogSource {
+                    source: Some(Source::Sha(sha.clone())),
+                }),
+                ..Default::default()
+            }),
+            Payload::GetCommitData(proto::GetCommitData {
+                shas: vec![sha.clone(), sha256.clone()],
+                ..Default::default()
+            }),
+            Payload::GitShow(proto::GitShow {
+                commit: sha,
+                ..Default::default()
+            }),
+            Payload::LoadCommitDiff(proto::LoadCommitDiff {
+                commit: sha256,
+                ..Default::default()
+            }),
+        ];
+        for payload in &requests {
+            assert!(web_git_request_allowed(payload), "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn web_git_requests_reject_mutations_and_unbounded_inputs() {
+        use proto::{envelope::Payload, git_log_source::Source};
+
+        let requests = [
+            Payload::Stage(proto::Stage::default()),
+            Payload::RunGitHook(proto::RunGitHook::default()),
+            Payload::GetTreeDiff(proto::GetTreeDiff::default()),
+            Payload::GitShow(proto::GitShow {
+                commit: "HEAD".into(),
+                ..Default::default()
+            }),
+            Payload::LoadCommitDiff(proto::LoadCommitDiff {
+                commit: "abcdef0".into(),
+                ..Default::default()
+            }),
+            Payload::GetCommitData(proto::GetCommitData {
+                shas: vec!["a".repeat(40); 65],
+                ..Default::default()
+            }),
+            Payload::GetInitialGraphData(proto::GetInitialGraphData {
+                log_source: Some(proto::GitLogSource {
+                    source: Some(Source::Branch("main".into())),
+                }),
+                ..Default::default()
+            }),
+            Payload::GetInitialGraphData(proto::GetInitialGraphData {
+                log_source: Some(proto::GitLogSource {
+                    source: Some(Source::All(proto::GitLogSourceAll {})),
+                }),
+                ..Default::default()
+            }),
+        ];
+        for payload in &requests {
+            assert!(!web_git_request_allowed(payload), "{payload:?}");
+        }
+    }
 
     #[cfg(unix)]
     mod unix {

@@ -1,3 +1,5 @@
+mod git_projection;
+
 use super::*;
 use std::io::ErrorKind;
 
@@ -63,13 +65,20 @@ impl Roots {
 pub struct ScopedFs {
     inner: Arc<dyn Fs>,
     roots: Roots,
+    executor: BackgroundExecutor,
 }
 
 impl ScopedFs {
-    pub fn new(inner: Arc<dyn Fs>, project: &Path, dependencies: &[PathBuf]) -> Result<Arc<Self>> {
+    pub fn new(
+        inner: Arc<dyn Fs>,
+        project: &Path,
+        dependencies: &[PathBuf],
+        executor: BackgroundExecutor,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             inner,
             roots: Roots::new(project, dependencies)?,
+            executor,
         }))
     }
 
@@ -109,6 +118,20 @@ impl Watcher for ScopedWatcher {
 impl Fs for ScopedFs {
     fn allows_write(&self, path: &Path) -> bool {
         self.write_path(path).is_ok()
+    }
+
+    fn open_repo(&self, dot_git: &Path, _: Option<&Path>) -> Result<Arc<dyn GitRepository>> {
+        use git::repository::GitReadProjection as _;
+
+        let projection = git_projection::Projection::new(&self.roots, dot_git, self.inner.clone())?;
+        let snapshot = projection.snapshot();
+        Ok(Arc::new(RealGitRepository::new_scoped_read_only(
+            projection.source_git_dir(),
+            snapshot.dot_git(),
+            projection.system_git().to_owned(),
+            self.executor.clone(),
+            projection.clone(),
+        )?))
     }
 
     async fn create_dir(&self, path: &Path) -> Result<()> {
@@ -346,7 +369,7 @@ mod tests {
         let project = dunce::simplified(parent.path());
         let ignore_file = project.join(".gitignore");
         std::fs::write(&ignore_file, "ignored.txt\n").expect("write the ignore file");
-        let fs = ScopedFs::new(RealFs::new(None, executor), project, &[])
+        let fs = ScopedFs::new(RealFs::new(None, executor.clone()), project, &[], executor)
             .expect("create the scoped filesystem");
 
         let entries: Vec<_> = fs

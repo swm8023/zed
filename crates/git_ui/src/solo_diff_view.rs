@@ -1,4 +1,7 @@
-use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings};
+use crate::{
+    git_panel::{GitStatusEntry, WEB_GIT_READ_ONLY},
+    git_panel_settings::GitPanelSettings,
+};
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
@@ -864,96 +867,98 @@ impl Render for SoloDiffGitToolbar {
                     ),
             )
             .child(Divider::vertical())
-            .child(
-                h_group_sm()
-                    .when(button_states.selection, |el| {
-                        el.child(
-                            Button::new("stage", "Toggle Staged")
-                                .disabled(!button_states.stage && !button_states.unstage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Toggle Staged",
-                                    &ToggleStaged,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&ToggleStaged, window, cx)
-                                })),
-                        )
-                    })
-                    .when(!button_states.selection, |el| {
-                        el.child(
-                            Button::new("stage", "Stage")
-                                .disabled(!button_states.stage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Stage and Go to Next Hunk",
-                                    &StageAndNext,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&StageAndNext, window, cx)
-                                })),
-                        )
+            .when(!WEB_GIT_READ_ONLY, |this| {
+                this.child(
+                    h_group_sm()
+                        .when(button_states.selection, |el| {
+                            el.child(
+                                Button::new("stage", "Toggle Staged")
+                                    .disabled(!button_states.stage && !button_states.unstage)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Toggle Staged",
+                                        &ToggleStaged,
+                                        &focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&ToggleStaged, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(!button_states.selection, |el| {
+                            el.child(
+                                Button::new("stage", "Stage")
+                                    .disabled(!button_states.stage)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Stage and Go to Next Hunk",
+                                        &StageAndNext,
+                                        &focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&StageAndNext, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("unstage", "Unstage")
+                                    .disabled(!button_states.unstage)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Unstage and Go to Next Hunk",
+                                        &UnstageAndNext,
+                                        &focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&UnstageAndNext, window, cx)
+                                    })),
+                            )
+                        })
                         .child(
-                            Button::new("unstage", "Unstage")
-                                .disabled(!button_states.unstage)
+                            Button::new("restore", "Restore")
                                 .tooltip(Tooltip::for_action_title_in(
-                                    "Unstage and Go to Next Hunk",
-                                    &UnstageAndNext,
+                                    "Restore selected hunk",
+                                    &Restore,
                                     &focus_handle,
                                 ))
+                                .disabled(!button_states.restore)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&UnstageAndNext, window, cx)
+                                    this.dispatch_action(&Restore, window, cx)
                                 })),
-                        )
-                    })
-                    .child(
-                        Button::new("restore", "Restore")
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Restore selected hunk",
-                                &Restore,
-                                &focus_handle,
-                            ))
-                            .disabled(!button_states.restore)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&Restore, window, cx)
-                            })),
-                    ),
-            )
-            .child(Divider::vertical())
-            .child(h_group_sm().child(if button_states.stage_file {
-                Button::new("stage-file", "Stage All")
-                    .width(rems_from_px(80_f32))
-                    .disabled(!button_states.stage_file)
-                    .tooltip(Tooltip::for_action_title_in(
-                        "Stage All",
-                        &StageFile,
-                        &focus_handle,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
-            } else {
-                Button::new("unstage-file", "Unstage All")
-                    .width(rems_from_px(80_f32))
-                    .disabled(!button_states.unstage_file)
-                    .tooltip(Tooltip::for_action_title_in(
-                        "Unstage All",
-                        &UnstageFile,
-                        &focus_handle,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.unstage_file(window, cx)))
-            }))
-            .child(Divider::vertical())
-            .child(
-                Button::new("commit", "Commit")
-                    .tooltip(Tooltip::for_action_title_in(
-                        "Commit",
-                        &Commit,
-                        &focus_handle,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dispatch_action(&Commit, window, cx);
-                    })),
-            )
-            .child(Divider::vertical())
+                        ),
+                )
+                .child(Divider::vertical())
+                .child(h_group_sm().child(if button_states.stage_file {
+                    Button::new("stage-file", "Stage All")
+                        .width(rems_from_px(80_f32))
+                        .disabled(!button_states.stage_file)
+                        .tooltip(Tooltip::for_action_title_in(
+                            "Stage All",
+                            &StageFile,
+                            &focus_handle,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
+                } else {
+                    Button::new("unstage-file", "Unstage All")
+                        .width(rems_from_px(80_f32))
+                        .disabled(!button_states.unstage_file)
+                        .tooltip(Tooltip::for_action_title_in(
+                            "Unstage All",
+                            &UnstageFile,
+                            &focus_handle,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| this.unstage_file(window, cx)))
+                }))
+                .child(Divider::vertical())
+                .child(
+                    Button::new("commit", "Commit")
+                        .tooltip(Tooltip::for_action_title_in(
+                            "Commit",
+                            &Commit,
+                            &focus_handle,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&Commit, window, cx);
+                        })),
+                )
+                .child(Divider::vertical())
+            })
             .child(
                 IconButton::new("solo-diff-toggle-excerpts", expand_icon)
                     .icon_size(IconSize::Small)

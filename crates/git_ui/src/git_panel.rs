@@ -108,6 +108,7 @@ use zed_actions::{
 };
 
 const GIT_PANEL_KEY: &str = "GitPanel";
+pub(crate) const WEB_GIT_READ_ONLY: bool = cfg!(target_family = "wasm");
 const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 // TODO: We should revise this part. It seems the indentation width is not aligned with the one in project panel
 const TREE_INDENT: f32 = 16.0;
@@ -548,7 +549,7 @@ pub fn register(workspace: &mut Workspace) {
         workspace.toggle_panel_focus::<GitPanel>(window, cx);
     });
     workspace.register_action(|workspace, _: &FocusEditor, window, cx| {
-        if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
+        if !WEB_GIT_READ_ONLY && let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
             panel.update(cx, |panel, cx| panel.focus_editor(&FocusEditor, window, cx));
         }
     });
@@ -557,45 +558,47 @@ pub fn register(workspace: &mut Workspace) {
             workspace.close_panel::<GitPanel>(window, cx);
         }
     });
-    workspace.register_action(|workspace, _: &ExpandCommitEditor, window, cx| {
-        CommitModal::toggle(workspace, None, window, cx)
-    });
-    workspace.register_action(|workspace, _: &ToggleFillCommitEditor, window, cx| {
-        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
-            panel.update(cx, |panel, cx| {
-                panel.toggle_fill_commit_editor(&Default::default(), window, cx)
-            });
-        }
-    });
-    workspace.register_action(|workspace, _: &ToggleCommitEditor, window, cx| {
-        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
-            panel.update(cx, |panel, cx| {
-                panel.toggle_commit_editor(&Default::default(), window, cx)
-            });
-        }
-    });
-    workspace.register_action(|workspace, action: &ShowBranchChanges, window, cx| {
-        if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
-            panel.update(cx, |panel, cx| {
-                panel.show_branch_changes(action, window, cx)
-            });
-        }
-    });
+    if !WEB_GIT_READ_ONLY {
+        workspace.register_action(|workspace, _: &ExpandCommitEditor, window, cx| {
+            CommitModal::toggle(workspace, None, window, cx)
+        });
+        workspace.register_action(|workspace, _: &ToggleFillCommitEditor, window, cx| {
+            if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.toggle_fill_commit_editor(&Default::default(), window, cx)
+                });
+            }
+        });
+        workspace.register_action(|workspace, _: &ToggleCommitEditor, window, cx| {
+            if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.toggle_commit_editor(&Default::default(), window, cx)
+                });
+            }
+        });
+        workspace.register_action(|workspace, action: &ShowBranchChanges, window, cx| {
+            if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.show_branch_changes(action, window, cx)
+                });
+            }
+        });
+        workspace.register_action(|workspace, _: &CompareAgainstBase, window, cx| {
+            if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
+                panel.update(cx, |panel, cx| panel.choose_branch_base(window, cx));
+            }
+        });
+        workspace.register_action(|workspace, _: &git::Init, window, cx| {
+            if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.git_init(window, cx));
+            }
+        });
+    }
     workspace.register_action(|workspace, action: &ShowUncommittedChanges, window, cx| {
         if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
             panel.update(cx, |panel, cx| {
                 panel.show_uncommitted_changes(action, window, cx)
             });
-        }
-    });
-    workspace.register_action(|workspace, _: &CompareAgainstBase, window, cx| {
-        if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
-            panel.update(cx, |panel, cx| panel.choose_branch_base(window, cx));
-        }
-    });
-    workspace.register_action(|workspace, _: &git::Init, window, cx| {
-        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
-            panel.update(cx, |panel, cx| panel.git_init(window, cx));
         }
     });
     workspace.register_action(|workspace, _: &ShowGitJobQueue, window, cx| {
@@ -4944,7 +4947,7 @@ impl GitPanel {
     }
 
     fn can_push_and_pull(&self, cx: &App) -> bool {
-        !self.project.read(cx).is_via_collab()
+        !WEB_GIT_READ_ONLY && !self.project.read(cx).is_via_collab()
     }
 
     fn start_remote_operation(
@@ -5225,7 +5228,9 @@ impl GitPanel {
             self.update_active_history_sha(cx);
             self.reset_branch_state(window, cx);
         }
-        self.reopen_commit_buffer(window, cx);
+        if !WEB_GIT_READ_ONLY {
+            self.reopen_commit_buffer(window, cx);
+        }
         self.preload_commit_history(cx);
         if self.active_tab == GitPanelTab::History {
             self.load_commit_history(cx);
@@ -6123,15 +6128,17 @@ impl GitPanel {
     }
 
     pub fn can_commit(&self) -> bool {
-        (self.has_staged_changes() || self.has_tracked_changes()) && !self.has_unstaged_conflicts()
+        !WEB_GIT_READ_ONLY
+            && (self.has_staged_changes() || self.has_tracked_changes())
+            && !self.has_unstaged_conflicts()
     }
 
     pub fn can_stage_all(&self) -> bool {
-        self.has_unstaged_changes()
+        !WEB_GIT_READ_ONLY && self.has_unstaged_changes()
     }
 
     pub fn can_unstage_all(&self) -> bool {
-        self.has_staged_changes()
+        !WEB_GIT_READ_ONLY && self.has_staged_changes()
     }
 
     /// Computes tree indentation depths for visible entries in the given range.
@@ -6491,7 +6498,9 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(self.render_changes_mode_menu(cx))
+                        .when(!WEB_GIT_READ_ONLY, |this| {
+                            this.child(self.render_changes_mode_menu(cx))
+                        })
                         .child(
                             ButtonLike::new("diff-button")
                                 .child(
@@ -6542,7 +6551,7 @@ impl GitPanel {
                     h_flex()
                         .gap_1()
                         .child(self.render_view_options_menu("view_options_menu"))
-                        .when(!is_branch_mode, |this| {
+                        .when(!WEB_GIT_READ_ONLY && !is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))
                         }),
                 ),
@@ -6580,15 +6589,19 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let active_repository = self.active_repository.clone()?;
+        let branch = active_repository.read(cx).branch.clone();
+        let head_commit = active_repository.read(cx).head_commit.clone();
+        let display_name = repository_display_name(Some(&active_repository), &self.project, cx);
+        let repo_footer =
+            PanelRepoFooter::new(display_name, branch, head_commit, Some(cx.entity()));
+        if WEB_GIT_READ_ONLY {
+            return Some(v_flex().child(repo_footer));
+        }
+
         let settings = ThemeSettings::get_global(cx);
         let panel_editor_style =
             git_commit_editor_style(settings.git_commit_buffer_font_size(cx), cx);
         let editor_focus_handle = self.commit_editor.focus_handle(cx);
-        let branch = active_repository.read(cx).branch.clone();
-        let head_commit = active_repository.read(cx).head_commit.clone();
-
-        let git_panel = cx.entity();
-        let display_name = repository_display_name(Some(&active_repository), &self.project, cx);
         let editor_is_long = self.commit_editor.update(cx, |editor, cx| {
             editor.max_point(cx).row().0 >= MAX_PANEL_EDITOR_LINES as u32
         });
@@ -6680,12 +6693,7 @@ impl GitPanel {
 
         let footer = v_flex()
             .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
-            .child(PanelRepoFooter::new(
-                display_name,
-                branch,
-                head_commit,
-                Some(git_panel),
-            ))
+            .child(repo_footer)
             .when(title_exceeds_limit, |this| {
                 this.child(
                     h_flex()
@@ -7504,7 +7512,7 @@ impl GitPanel {
     ) -> Option<LogSource> {
         let repository = active_repository.read(cx);
         let head_commit = repository.head_commit.as_ref()?;
-        if let Some(branch) = repository.branch.as_ref() {
+        if !WEB_GIT_READ_ONLY && let Some(branch) = repository.branch.as_ref() {
             Some(LogSource::Branch(branch.name().to_string().into()))
         } else {
             Some(LogSource::Sha(head_commit.sha.as_ref().parse().ok()?))
@@ -7908,7 +7916,8 @@ impl GitPanel {
     }
 
     fn render_no_changes_ui(&self, cx: &Context<Self>) -> AnyElement {
-        let show_branch_diff = self.changes_count == 0 && !self.is_on_main_branch(cx);
+        let show_branch_diff =
+            !WEB_GIT_READ_ONLY && self.changes_count == 0 && !self.is_on_main_branch(cx);
 
         v_flex()
             .gap_1()
@@ -7977,6 +7986,12 @@ impl GitPanel {
     }
 
     fn render_uninitialized_ui(&self, cx: &mut Context<Self>) -> AnyElement {
+        if WEB_GIT_READ_ONLY {
+            return Label::new("No Git Repositories")
+                .color(Color::Muted)
+                .into_any_element();
+        }
+
         let project = self.project.read(cx);
         let worktree_count = project.visible_worktrees(cx).count();
         // `git init` can't run inside a worktree whose root is a single file.
@@ -8439,33 +8454,39 @@ impl GitPanel {
         ContextMenu::build(window, cx, |context_menu, _, _| {
             context_menu
                 .context(self.focus_handle.clone())
-                .action(stage_title, ToggleStaged.boxed_clone())
-                .action(restore_title, RestoreFile::default().boxed_clone())
-                .separator()
+                .when(!WEB_GIT_READ_ONLY, |context_menu| {
+                    context_menu
+                        .action(stage_title, ToggleStaged.boxed_clone())
+                        .action(restore_title, RestoreFile::default().boxed_clone())
+                        .separator()
+                })
                 .action("Unstaged Changes", ViewUnstagedChanges.boxed_clone())
                 .action("Staged Changes", ViewStagedChanges.boxed_clone())
                 .separator()
                 .action(titles.copy_path, CopyPath.boxed_clone())
                 .action(titles.copy_relative_path, CopyRelativePath.boxed_clone())
-                .separator()
-                .action_disabled_when(
-                    !all_created,
-                    if is_bulk && plural {
-                        "Add Files to .gitignore"
-                    } else {
-                        "Add to .gitignore"
-                    },
-                    git::AddToGitignore.boxed_clone(),
-                )
-                .action_disabled_when(
-                    !all_created,
-                    if is_bulk && plural {
-                        "Add Files to .git/info/exclude"
-                    } else {
-                        "Add to .git/info/exclude"
-                    },
-                    git::AddToGitInfoExclude.boxed_clone(),
-                )
+                .when(!WEB_GIT_READ_ONLY, |context_menu| {
+                    context_menu
+                        .separator()
+                        .action_disabled_when(
+                            !all_created,
+                            if is_bulk && plural {
+                                "Add Files to .gitignore"
+                            } else {
+                                "Add to .gitignore"
+                            },
+                            git::AddToGitignore.boxed_clone(),
+                        )
+                        .action_disabled_when(
+                            !all_created,
+                            if is_bulk && plural {
+                                "Add Files to .git/info/exclude"
+                            } else {
+                                "Add to .git/info/exclude"
+                            },
+                            git::AddToGitInfoExclude.boxed_clone(),
+                        )
+                })
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
                         .separator()
@@ -8473,11 +8494,14 @@ impl GitPanel {
                         .action(titles.open_file_diff, menu::SecondaryConfirm.boxed_clone())
                         .action(titles.view_file, ViewFile.boxed_clone())
                 })
-                .when(is_file_or_bulk && has_tracked, |context_menu| {
-                    context_menu
-                        .separator()
-                        .action(titles.view_file_history, Box::new(git::FileHistory))
-                })
+                .when(
+                    !WEB_GIT_READ_ONLY && is_file_or_bulk && has_tracked,
+                    |context_menu| {
+                        context_menu
+                            .separator()
+                            .action(titles.view_file_history, Box::new(git::FileHistory))
+                    },
+                )
         })
     }
 
@@ -8550,7 +8574,7 @@ impl GitPanel {
     ) {
         // Every action in this menu acts on uncommitted changes, which the
         // branch list doesn't show.
-        if self.is_branch_mode() {
+        if WEB_GIT_READ_ONLY || self.is_branch_mode() {
             return;
         }
         let has_stash_items = self.stash_entries.entries.len() > 0;
@@ -9155,7 +9179,7 @@ impl GitPanel {
     }
 
     fn has_write_access(&self, cx: &App) -> bool {
-        !self.project.read(cx).is_read_only(cx)
+        !WEB_GIT_READ_ONLY && !self.project.read(cx).is_read_only(cx)
     }
 
     pub fn load_commit_template(
@@ -9382,6 +9406,12 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stash_staged))
                     .on_action(cx.listener(Self::stash_pop))
             })
+            .when(!WEB_GIT_READ_ONLY, |this| {
+                this.on_action(cx.listener(Self::view_file_history))
+                    .on_action(cx.listener(Self::focus_editor))
+                    .on_action(cx.listener(Self::expand_commit_editor))
+                    .on_action(cx.listener(Self::toggle_commit_editor))
+            })
             .when(can_stage_rows, |this| {
                 this.on_action(cx.listener(Self::toggle_staged_for_selected))
                     .on_action(cx.listener(Self::stage_range))
@@ -9408,15 +9438,11 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::open_diff))
             .on_action(cx.listener(Self::open_solo_diff))
             .on_action(cx.listener(Self::view_file))
-            .on_action(cx.listener(Self::view_file_history))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
             .on_action(cx.listener(Self::view_unstaged_changes))
             .on_action(cx.listener(Self::view_staged_changes))
             .on_action(cx.listener(Self::focus_changes_list))
-            .on_action(cx.listener(Self::focus_editor))
-            .on_action(cx.listener(Self::expand_commit_editor))
-            .on_action(cx.listener(Self::toggle_commit_editor))
             .on_action(cx.listener(Self::set_sort_by_path))
             .on_action(cx.listener(Self::set_sort_by_name))
             .on_action(cx.listener(Self::set_group_by_none))
@@ -9457,10 +9483,10 @@ impl Render for GitPanel {
                                 })
                             })
                             .children(self.render_footer(window, cx))
-                            .when(self.amend_pending, |this| {
+                            .when(!WEB_GIT_READ_ONLY && self.amend_pending, |this| {
                                 this.child(self.render_pending_amend(cx))
                             })
-                            .when(!self.amend_pending, |this| {
+                            .when(!WEB_GIT_READ_ONLY && !self.amend_pending, |this| {
                                 this.children(self.render_previous_commit(window, cx))
                             }),
                         GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
@@ -9788,7 +9814,7 @@ impl RenderOnce for PanelRepoFooter {
             })
             .into_any_element();
 
-        let branch_selector_button = Button::new("branch-selector", branch_name)
+        let branch_selector_button = Button::new("branch-selector", branch_name.clone())
             .size(ButtonSize::None)
             .label_size(LabelSize::Small)
             .truncate(true)
@@ -9840,7 +9866,13 @@ impl RenderOnce for PanelRepoFooter {
                             },
                         )
                     })
-                    .child(div().child(branch_selector).min_w_0()),
+                    .child(div().min_w_0().map(|this| {
+                        if WEB_GIT_READ_ONLY {
+                            this.child(Label::new(branch_name).size(LabelSize::Small).truncate())
+                        } else {
+                            this.child(branch_selector)
+                        }
+                    })),
             )
             .children(if let Some(git_panel) = self.git_panel {
                 git_panel.update(cx, |git_panel, cx| git_panel.render_remote_button(cx))

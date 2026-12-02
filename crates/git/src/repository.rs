@@ -786,7 +786,56 @@ pub fn delete_branch_flag(is_remote_tracking_ref: bool, force: bool) -> &'static
     }
 }
 
+pub trait GitReadProjection: Send + Sync {
+    fn refresh(&self) -> BoxFuture<'_, Result<()>>;
+    fn snapshot(&self) -> Arc<dyn GitReadSnapshot>;
+}
+
+pub trait GitReadSnapshot: Send + Sync {
+    /// Path to the private `.git` directory in an immutable checkout generation.
+    /// The checkout's parent is private and must contain no projected repository files.
+    fn dot_git(&self) -> &Path;
+}
+
+/// Enumerate the paths in a private Git projection's index before publishing it.
+pub async fn projected_git_tracked_paths(
+    git_binary_path: &Path,
+    dot_git: &Path,
+) -> Result<Vec<RepoPath>> {
+    anyhow::ensure!(
+        git_binary_path.is_absolute()
+            && dot_git.is_absolute()
+            && dot_git.file_name() == Some(OsStr::new(".git")),
+        "Invalid Git read projection"
+    );
+    let worktree = dot_git.parent().context("Git projection has no worktree")?;
+    let mut command = new_command(git_binary_path);
+    configure_projected_git_command(&mut command, worktree, dot_git);
+    let output = command
+        .args(["--no-optional-locks", "--no-pager"])
+        .args(["ls-files", "--cached", "-z"])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Reading the Git projection's index failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::str::from_utf8(&output.stdout)?
+        .split_terminator('\0')
+        .map(RepoPath::new)
+        .collect()
+}
+
 pub trait GitRepository: Send + Sync {
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<()>> {
+        futures::future::ready(Ok(())).boxed()
+    }
+
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.
@@ -1163,6 +1212,7 @@ pub struct RealGitRepository {
     any_git_binary_help_output: Arc<Mutex<Option<SharedString>>>,
     executor: BackgroundExecutor,
     is_trusted: Arc<AtomicBool>,
+    projection: Option<Arc<dyn GitReadProjection>>,
 }
 
 #[derive(Debug)]
@@ -1261,7 +1311,49 @@ impl RealGitRepository {
             executor,
             any_git_binary_help_output: Arc::new(Mutex::new(None)),
             is_trusted: Arc::new(AtomicBool::new(false)),
+            projection: None,
         })
+    }
+
+    /// The source path identifies the repository for callers. Git only opens the private projection.
+    pub fn new_scoped_read_only(
+        source_dot_git: &Path,
+        projection_dot_git: &Path,
+        git_binary_path: PathBuf,
+        executor: BackgroundExecutor,
+        projection: Arc<dyn GitReadProjection>,
+    ) -> Result<Self> {
+        let snapshot = projection.snapshot();
+        anyhow::ensure!(
+            projection_dot_git.is_absolute()
+                && projection_dot_git.file_name() == Some(OsStr::new(".git"))
+                && projection_dot_git == snapshot.dot_git(),
+            "Invalid Git read projection"
+        );
+        anyhow::ensure!(
+            git_binary_path.is_absolute(),
+            "Git executable must be absolute"
+        );
+        Ok(Self {
+            git_dir: source_dot_git.to_path_buf(),
+            common_dir: source_dot_git.to_path_buf(),
+            working_directory: None,
+            system_git_binary_path: None,
+            any_git_binary_path: git_binary_path,
+            any_git_binary_help_output: Arc::new(Mutex::new(None)),
+            executor,
+            is_trusted: Arc::new(AtomicBool::new(false)),
+            projection: Some(projection),
+        })
+    }
+
+    fn projected_git_binary(&self) -> Option<GitBinary> {
+        let snapshot = self.projection.as_ref()?.snapshot();
+        Some(GitBinary::for_projection(
+            self.any_git_binary_path.clone(),
+            self.executor.clone(),
+            snapshot,
+        ))
     }
 
     fn working_directory(&self) -> Result<PathBuf> {
@@ -1277,6 +1369,9 @@ impl RealGitRepository {
     }
 
     fn git_binary_in_worktree(&self) -> Result<GitBinary> {
+        if let Some(git) = self.projected_git_binary() {
+            return Ok(git);
+        }
         Ok(GitBinary::new(
             self.any_git_binary_path.clone(),
             self.working_directory()?,
@@ -1287,6 +1382,9 @@ impl RealGitRepository {
     }
 
     fn git_binary(&self) -> GitBinary {
+        if let Some(git) = self.projected_git_binary() {
+            return git;
+        }
         GitBinary::new(
             self.any_git_binary_path.clone(),
             self.command_directory(),
@@ -1297,6 +1395,9 @@ impl RealGitRepository {
     }
 
     fn edit_ref(&self, edit: RefEdit) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary();
         self.executor
             .spawn(async move {
@@ -1389,7 +1490,23 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
     urls
 }
 
+fn reject_projected_git_write<T: Send + 'static>() -> BoxFuture<'static, Result<T>> {
+    futures::future::ready(Err(anyhow!("Git is read-only in this browser workspace"))).boxed()
+}
+
 impl GitRepository for RealGitRepository {
+    fn is_read_only(&self) -> bool {
+        self.projection.is_some()
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<()>> {
+        if let Some(projection) = &self.projection {
+            projection.refresh()
+        } else {
+            futures::future::ready(Ok(())).boxed()
+        }
+    }
+
     fn path(&self) -> PathBuf {
         self.git_dir.clone()
     }
@@ -1402,6 +1519,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                git.validate_projected_revision(&commit)?;
                 let output = git
                     .build_command(&[
                         "show",
@@ -1442,8 +1560,9 @@ impl GitRepository for RealGitRepository {
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>> {
         let git = self.git_binary();
-        let shallow_file_path = self.common_dir.join("shallow");
+        let shallow_file_path = git.projected_metadata_path("shallow", &self.common_dir);
         cx.background_spawn(async move {
+            git.validate_projected_revision(&commit)?;
             if !ignore_shallow_boundary
                 && is_shallow_boundary_commit(&git, &shallow_file_path, &commit).await?
             {
@@ -1556,6 +1675,9 @@ impl GitRepository for RealGitRepository {
         mode: ResetMode,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         async move {
             let git = git?;
@@ -1585,6 +1707,9 @@ impl GitRepository for RealGitRepository {
         paths: Vec<RepoPath>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         async move {
             let git = git?;
@@ -1633,6 +1758,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>> {
+        if self.is_read_only() {
+            return futures::future::ready(Ok(None)).boxed();
+        }
         let working_directory = self.working_directory();
         let git_binary = self.git_binary_in_worktree();
 
@@ -1681,6 +1809,9 @@ impl GitRepository for RealGitRepository {
         env: Arc<HashMap<String, String>>,
         is_executable: bool,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary();
         self.executor
             .spawn(async move {
@@ -1879,9 +2010,13 @@ impl GitRepository for RealGitRepository {
     }
 
     fn merge_message(&self) -> BoxFuture<'_, Option<String>> {
-        let path = self.path().join("MERGE_MSG");
+        let git = self.git_binary();
+        let source_git_dir = self.git_dir.clone();
         self.executor
-            .spawn(async move { std::fs::read_to_string(&path).ok() })
+            .spawn(async move {
+                std::fs::read_to_string(git.projected_metadata_path("MERGE_MSG", &source_git_dir))
+                    .ok()
+            })
             .boxed()
     }
 
@@ -1914,7 +2049,19 @@ impl GitRepository for RealGitRepository {
 
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
         let git = self.git_binary_in_worktree();
-        let working_directory = self.working_directory.clone();
+        let required_revisions = match &request {
+            DiffTreeType::MergeBase { base, head } | DiffTreeType::Since { base, head } => {
+                [Some(base), Some(head)]
+            }
+            DiffTreeType::MergeBaseWithWorktree { base } => [Some(base), None],
+        };
+        if let Ok(git) = &git {
+            for revision in required_revisions.into_iter().flatten() {
+                if let Err(error) = git.validate_projected_revision(revision) {
+                    return futures::future::ready(Err(error)).boxed();
+                }
+            }
+        }
         let merge_base_ref = match &request {
             DiffTreeType::MergeBaseWithWorktree { base } => Some(base.clone()),
             DiffTreeType::MergeBase { .. } | DiffTreeType::Since { .. } => None,
@@ -1974,9 +2121,7 @@ impl GitRepository for RealGitRepository {
                 let Some(merge_base_ref) = merge_base_ref else {
                     return Ok(tree_diff);
                 };
-                let Some(working_directory) = working_directory else {
-                    return Ok(tree_diff);
-                };
+                let working_directory = &git.working_directory;
                 if !tree_diff
                     .entries
                     .values()
@@ -2224,6 +2369,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
+        if self.is_read_only() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
         let git = self.git_binary();
         let main_worktree_path = original_repo_path_from_common_dir(&self.common_dir);
         self.executor
@@ -2250,6 +2398,9 @@ impl GitRepository for RealGitRepository {
         &self,
         worktree_path: PathBuf,
     ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        if self.is_read_only() {
+            return futures::future::ready(Ok(None)).boxed();
+        }
         self.executor
             .spawn(async move {
                 match std::fs::metadata(&worktree_path) {
@@ -2279,6 +2430,9 @@ impl GitRepository for RealGitRepository {
         target: CreateWorktreeTarget,
         path: PathBuf,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary();
         let mut args = vec![OsString::from("worktree"), OsString::from("add")];
 
@@ -2323,6 +2477,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn remove_worktree(&self, path: PathBuf, force: bool) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary();
 
         self.executor
@@ -2340,6 +2497,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn rename_worktree(&self, old_path: PathBuf, new_path: PathBuf) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary();
 
         self.executor
@@ -2363,6 +2523,9 @@ impl GitRepository for RealGitRepository {
         worktree_path: PathBuf,
         create: bool,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = GitBinary::new(
             self.any_git_binary_path.clone(),
             worktree_path,
@@ -2384,6 +2547,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2442,6 +2608,9 @@ impl GitRepository for RealGitRepository {
         name: String,
         base_branch: Option<String>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary_in_worktree();
 
         self.executor
@@ -2461,6 +2630,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn rename_branch(&self, branch: String, new_name: String) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary_in_worktree();
 
         self.executor
@@ -2480,6 +2652,9 @@ impl GitRepository for RealGitRepository {
         name: String,
         force: bool,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary_in_worktree();
 
         self.executor
@@ -2534,6 +2709,7 @@ impl GitRepository for RealGitRepository {
                     }
                     DiffType::HeadToWorktree => git.build_command(&["diff"]).output().await?,
                     DiffType::MergeBase { base_ref } => {
+                        git.validate_projected_revision(&base_ref)?;
                         git.build_command(&["diff", "--merge-base", base_ref.as_ref(), "--"])
                             .output()
                             .await?
@@ -2587,6 +2763,9 @@ impl GitRepository for RealGitRepository {
         paths: Vec<RepoPath>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2614,6 +2793,9 @@ impl GitRepository for RealGitRepository {
         paths: Vec<RepoPath>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
 
         self.executor
@@ -2644,6 +2826,9 @@ impl GitRepository for RealGitRepository {
         message: Option<String>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2675,6 +2860,9 @@ impl GitRepository for RealGitRepository {
         message: Option<String>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2702,6 +2890,9 @@ impl GitRepository for RealGitRepository {
         index: Option<usize>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2727,6 +2918,9 @@ impl GitRepository for RealGitRepository {
         index: Option<usize>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2752,6 +2946,9 @@ impl GitRepository for RealGitRepository {
         index: Option<usize>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2780,6 +2977,9 @@ impl GitRepository for RealGitRepository {
         askpass: AskPassDelegate,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         // Note: Do not spawn this command on the background thread, it might pop open the credential helper
         // which we want to block on.
@@ -2831,6 +3031,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary();
         self.executor
             .spawn(async move {
@@ -2851,6 +3054,9 @@ impl GitRepository for RealGitRepository {
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let working_directory = self.command_directory();
         let git_directory = self.path();
         let executor = cx.background_executor().clone();
@@ -2893,6 +3099,9 @@ impl GitRepository for RealGitRepository {
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let working_directory = self.command_directory();
         let git_directory = self.path();
         let executor = cx.background_executor().clone();
@@ -2932,6 +3141,9 @@ impl GitRepository for RealGitRepository {
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let working_directory = self.command_directory();
         let git_directory = self.path();
         let remote_name = format!("{}", fetch_options);
@@ -3032,6 +3244,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn remove_remote(&self, name: String) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary();
         self.executor
             .spawn(async move {
@@ -3042,6 +3257,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn create_remote(&self, name: String, url: String) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary();
         self.executor
             .spawn(async move {
@@ -3083,6 +3301,9 @@ impl GitRepository for RealGitRepository {
     }
 
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -3140,6 +3361,9 @@ impl GitRepository for RealGitRepository {
         staged_sha: String,
         unstaged_sha: String,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -3235,6 +3459,9 @@ impl GitRepository for RealGitRepository {
         hook: RunHook,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.is_read_only() {
+            return reject_projected_git_write();
+        }
         let git_binary = self.git_binary_in_worktree();
         let git_dir = self.git_dir.clone();
         let help_output = self.any_git_binary_help_output();
@@ -3290,12 +3517,18 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
+            if let LogSource::Branch(branch) = &log_source {
+                git.validate_projected_revision(branch)?;
+            }
             let log_source_args = log_source.get_args();
             let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
-            command.stdout(Stdio::piped());
-            command.stderr(Stdio::piped());
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
             let mut child = command.spawn()?;
             let stdout = child.stdout.take().context("failed to get stdout")?;
@@ -3362,6 +3595,9 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
+            if let LogSource::Branch(branch) = &log_source {
+                git.validate_projected_revision(branch)?;
+            }
             let log_source_args = log_source.get_args();
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
@@ -3423,7 +3659,7 @@ impl GitRepository for RealGitRepository {
         commit_limit: usize,
     ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>> {
         let git = self.git_binary();
-        let shallow_file_path = self.common_dir.join("shallow");
+        let shallow_file_path = git.projected_metadata_path("shallow", &self.common_dir);
 
         async move {
             if paths.is_empty() {
@@ -3478,11 +3714,12 @@ impl GitRepository for RealGitRepository {
 
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
         let git_binary = self.git_binary();
+        let projection = self.projection.clone();
 
         let (request_tx, request_rx) = async_channel::bounded::<CommitDataRequest>(64);
 
         let task = self.executor.spawn(async move {
-            if let Err(error) = run_commit_data_reader(git_binary, request_rx).await {
+            if let Err(error) = run_commit_data_reader(git_binary, projection, request_rx).await {
                 log::error!("commit data reader failed: {error:?}");
             }
         });
@@ -3494,8 +3731,10 @@ impl GitRepository for RealGitRepository {
     }
 
     fn set_trusted(&self, trusted: bool) {
-        self.is_trusted
-            .store(trusted, std::sync::atomic::Ordering::Release);
+        self.is_trusted.store(
+            trusted && !self.is_read_only(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     fn is_trusted(&self) -> bool {
@@ -3504,23 +3743,35 @@ impl GitRepository for RealGitRepository {
 }
 
 async fn run_commit_data_reader(
-    git: GitBinary,
+    mut git: GitBinary,
+    projection: Option<Arc<dyn GitReadProjection>>,
     request_rx: async_channel::Receiver<CommitDataRequest>,
 ) -> Result<()> {
-    let mut process = git
-        .build_command(&["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting git cat-file --batch process")?;
-
-    let mut stdin = BufWriter::new(process.stdin.take().context("no stdin")?);
-    let mut stdout = BufReader::new(process.stdout.take().context("no stdout")?);
+    let (mut process, mut stdin, mut stdout) = start_commit_data_reader(&git)?;
+    let projected = projection.is_some();
 
     const MAX_BATCH_SIZE: usize = 64;
 
     while let Ok(first_request) = request_rx.recv().await {
+        if let Some(projection) = &projection {
+            let snapshot = projection.snapshot();
+            if !git
+                .projection_snapshot
+                .as_ref()
+                .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot))
+            {
+                let next_git = GitBinary::for_projection(
+                    git.git_binary_path.clone(),
+                    git.executor.clone(),
+                    snapshot,
+                );
+                let next_reader = start_commit_data_reader(&next_git)?;
+                process.kill().ok();
+                process.status().await?;
+                (process, stdin, stdout) = next_reader;
+                git = next_git;
+            }
+        }
         let mut pending_requests = vec![first_request];
 
         while pending_requests.len() < MAX_BATCH_SIZE {
@@ -3532,12 +3783,16 @@ async fn run_commit_data_reader(
 
         for request in &pending_requests {
             stdin.write_all(request.sha.to_string().as_bytes()).await?;
+            if projected {
+                // Ask Git to reject non-commits without emitting an object body.
+                stdin.write_all(b"^{commit}").await?;
+            }
             stdin.write_all(b"\n").await?;
         }
         stdin.flush().await?;
 
         for request in pending_requests {
-            let result = read_single_commit_response(&mut stdout, &request.sha).await;
+            let result = read_single_commit_response(&mut stdout, &request.sha, projected).await;
             request.response_tx.send(result).ok();
         }
     }
@@ -3548,37 +3803,61 @@ async fn run_commit_data_reader(
     Ok(())
 }
 
+fn start_commit_data_reader(
+    git: &GitBinary,
+) -> Result<(
+    util::command::Child,
+    BufWriter<impl smol::io::AsyncWrite + Unpin + Send + use<>>,
+    BufReader<impl smol::io::AsyncRead + Unpin + Send + use<>>,
+)> {
+    let stderr = if git.projection_snapshot.is_some() {
+        // A non-commit query produces a diagnostic as well as a framed missing response.
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let mut process = git
+        .build_command(&["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting git cat-file --batch process")?;
+    let stdin = BufWriter::new(process.stdin.take().context("no stdin")?);
+    let stdout = BufReader::new(process.stdout.take().context("no stdout")?);
+    Ok((process, stdin, stdout))
+}
+
 async fn read_single_commit_response<R: smol::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
     sha: &Oid,
+    require_exact_oid: bool,
 ) -> Result<CommitData> {
     let mut header_bytes = Vec::new();
     stdout.read_until(b'\n', &mut header_bytes).await?;
     let header_line = String::from_utf8_lossy(&header_bytes);
 
     let parts: Vec<&str> = header_line.trim().split(' ').collect();
-    if parts.len() < 3 {
-        bail!("invalid cat-file header: {header_line}");
-    }
-
-    let object_type = parts[1];
-    if object_type == "missing" {
-        bail!("object not found: {}", sha);
-    }
-
-    if object_type != "commit" {
-        bail!("expected commit object, got {object_type}");
-    }
-
-    let size: usize = parts[2]
+    let (object_id, size) = match parts.as_slice() {
+        [_, "missing"] => bail!("object not found: {sha}"),
+        [object_id, "commit", size] => (*object_id, *size),
+        [_, object_type, _] => bail!("expected commit object, got {object_type}"),
+        _ => bail!("invalid cat-file header: {header_line}"),
+    };
+    let size: usize = size
         .parse()
-        .with_context(|| format!("invalid object size: {}", parts[2]))?;
+        .with_context(|| format!("invalid object size: {size}"))?;
 
     let mut content = vec![0u8; size];
     stdout.read_exact(&mut content).await?;
 
     let mut newline = [0u8; 1];
     stdout.read_exact(&mut newline).await?;
+
+    if require_exact_oid && object_id.parse::<Oid>()? != *sha {
+        bail!("expected a commit object at {sha}");
+    }
 
     let content_str = String::from_utf8_lossy(&content);
     parse_cat_file_commit(*sha, &content_str)
@@ -3678,6 +3957,41 @@ fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
     args
 }
 
+fn configure_projected_git_command(
+    command: &mut util::command::Command,
+    worktree: &Path,
+    dot_git: &Path,
+) {
+    // Start outside the checkout so Windows does not search projected files for DLLs.
+    // Git still sees the checkout through its explicit --work-tree argument.
+    command
+        .env_clear()
+        .current_dir(worktree.parent().unwrap_or(dot_git));
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    command
+        .env("HOME", dot_git)
+        .env("XDG_CONFIG_HOME", dot_git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .arg("--git-dir")
+        .arg(dot_git)
+        .arg("--work-tree")
+        .arg(worktree)
+        .arg("-c")
+        .arg(format!("core.attributesFile={null_device}"))
+        .args(["-c", "core.fsmonitor=false"]);
+}
+
 pub(crate) struct GitBinary {
     git_binary_path: PathBuf,
     working_directory: PathBuf,
@@ -3686,6 +4000,7 @@ pub(crate) struct GitBinary {
     index_file_path: Option<PathBuf>,
     envs: HashMap<String, String>,
     is_trusted: bool,
+    projection_snapshot: Option<Arc<dyn GitReadSnapshot>>,
 }
 
 impl GitBinary {
@@ -3704,12 +4019,55 @@ impl GitBinary {
             index_file_path: None,
             envs: HashMap::default(),
             is_trusted,
+            projection_snapshot: None,
         }
+    }
+
+    fn for_projection(
+        git_binary_path: PathBuf,
+        executor: BackgroundExecutor,
+        snapshot: Arc<dyn GitReadSnapshot>,
+    ) -> Self {
+        let git_directory = snapshot.dot_git().to_path_buf();
+        let working_directory = git_directory
+            .parent()
+            .unwrap_or(&git_directory)
+            .to_path_buf();
+        let mut git = Self::new(
+            git_binary_path,
+            working_directory,
+            git_directory,
+            executor,
+            false,
+        );
+        git.projection_snapshot = Some(snapshot);
+        git
     }
 
     fn envs(mut self, envs: HashMap<String, String>) -> Self {
         self.envs = envs;
         self
+    }
+
+    fn projected_metadata_path(&self, name: &str, source_dir: &Path) -> PathBuf {
+        let git_dir = if self.projection_snapshot.is_some() {
+            &self.git_directory
+        } else {
+            source_dir
+        };
+        git_dir.join(name)
+    }
+
+    fn validate_projected_revision(&self, revision: &str) -> Result<()> {
+        if self.projection_snapshot.is_some() {
+            anyhow::ensure!(
+                !revision.is_empty()
+                    && !revision.starts_with('-')
+                    && !revision.bytes().any(|byte| byte.is_ascii_control()),
+                "Invalid revision in browser workspace"
+            );
+        }
+        Ok(())
     }
 
     pub async fn with_temp_index<R>(
@@ -3798,9 +4156,17 @@ impl GitBinary {
         S: AsRef<OsStr>,
     {
         let mut command = new_command(&self.git_binary_path);
-        command.current_dir(&self.working_directory);
-        // Disabled to stop malicious actors from running arbitrary commands via fsmonitor hooks
-        command.args(["-c", "core.fsmonitor=false"]);
+        if self.projection_snapshot.is_some() {
+            configure_projected_git_command(
+                &mut command,
+                &self.working_directory,
+                &self.git_directory,
+            );
+        } else {
+            command.current_dir(&self.working_directory);
+            // Disable fsmonitor hooks for all repository commands.
+            command.args(["-c", "core.fsmonitor=false"]);
+        }
         // Prepended signature lines would corrupt our --format parsers.
         command.args(["-c", "log.showSignature=false"]);
         command.arg("--no-optional-locks");
@@ -3836,7 +4202,9 @@ impl GitBinary {
         if let Some(index_file_path) = self.index_file_path.as_ref() {
             command.env("GIT_INDEX_FILE", index_file_path);
         }
-        command.envs(&self.envs);
+        if self.projection_snapshot.is_none() {
+            command.envs(&self.envs);
+        }
         command
     }
 
@@ -4305,6 +4673,90 @@ mod tests {
     fn git_init_repo(path: &Path) {
         fs::create_dir_all(path).expect("failed to create repo directory");
         git_command(path, ["init", "-b", "main"]);
+    }
+
+    #[gpui::test]
+    async fn test_scoped_repository_reads_new_generations_and_rejects_writes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        struct Snapshot(PathBuf);
+        impl GitReadSnapshot for Snapshot {
+            fn dot_git(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        struct Projection {
+            current: Mutex<Arc<dyn GitReadSnapshot>>,
+            next: Arc<dyn GitReadSnapshot>,
+        }
+        impl GitReadProjection for Projection {
+            fn refresh(&self) -> BoxFuture<'_, Result<()>> {
+                *self.current.lock() = self.next.clone();
+                futures::future::ready(Ok(())).boxed()
+            }
+
+            fn snapshot(&self) -> Arc<dyn GitReadSnapshot> {
+                self.current.lock().clone()
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for (directory, message) in [(&first, "first"), (&second, "second")] {
+            git_init_repo(directory);
+            git_command(directory, ["commit", "--allow-empty", "-m", message]);
+        }
+        fs::write(second.join("unstaged.txt"), "working copy").unwrap();
+        let second_head: Oid = git_command_output(&second, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        let git_executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(if cfg!(windows) { "git.exe" } else { "git" }))
+            .find(|path| path.is_file())
+            .expect("Git executable on PATH");
+        let projection = Arc::new(Projection {
+            current: Mutex::new(Arc::new(Snapshot(first.join(".git")))),
+            next: Arc::new(Snapshot(second.join(".git"))),
+        });
+        let source = temp.path().join("source/.git");
+        let repo = RealGitRepository::new_scoped_read_only(
+            &source,
+            &first.join(".git"),
+            git_executable,
+            cx.executor(),
+            projection,
+        )
+        .unwrap();
+
+        assert_eq!(repo.path(), source);
+        assert!(repo.is_read_only());
+        repo.set_trusted(true);
+        assert!(!repo.is_trusted());
+        assert!(repo.status(&[]).await.unwrap().entries.is_empty());
+        let reader = repo.commit_data_reader().unwrap();
+        let first_head = repo.head_sha().await.unwrap().parse().unwrap();
+        assert_eq!(
+            reader.read(first_head).await.unwrap().subject.as_ref(),
+            "first"
+        );
+
+        repo.refresh().await.unwrap();
+        assert_eq!(
+            reader.read(second_head).await.unwrap().subject.as_ref(),
+            "second"
+        );
+        assert_eq!(repo.status(&[]).await.unwrap().entries.len(), 1);
+        assert!(repo.show("--output".into()).await.is_err());
+        let error = repo
+            .reset("HEAD".into(), ResetMode::Soft, Arc::new(HashMap::default()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read-only"));
     }
 
     fn clone_remote_repository_with_main_and_feature(temp_dir: &Path) -> (PathBuf, PathBuf) {

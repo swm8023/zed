@@ -10196,6 +10196,7 @@ impl Repository {
                 let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
                     bail!("not a local repository")
                 };
+                backend.refresh().await?;
                 let snapshot = compute_snapshot(this.clone(), backend.clone(), &mut cx).await;
                 this.update(&mut cx, |this, cx| {
                     this.clear_pending_ops(cx);
@@ -10534,6 +10535,13 @@ impl Repository {
 
                 if changed_paths.is_empty() {
                     return Ok(());
+                }
+
+                if let Err(error) = backend.refresh().await {
+                    this.update(&mut cx, |this, _| {
+                        this.paths_needing_status_update.extend(changed_paths);
+                    })?;
+                    return Err(error);
                 }
 
                 let has_head = prev_snapshot.head_commit.is_some();
