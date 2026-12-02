@@ -313,6 +313,29 @@ impl Render for PlatformTitleBar {
                     .w_full()
                     .children(children),
             )
+            .when(theme_settings::uses_builtin_appearance(cx), |title_bar| {
+                let label = if cx.theme().appearance().is_light() {
+                    "Switch to dark mode"
+                } else {
+                    "Switch to light mode"
+                };
+                title_bar.child(
+                    div()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            IconButton::new("toggle-appearance", IconName::ActionColorMode)
+                                .aria_label(label)
+                                .tooltip(ui::Tooltip::text(label))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(zed_actions::theme::ToggleMode),
+                                        cx,
+                                    )
+                                }),
+                        ),
+                )
+            })
             .when(
                 !window.is_fullscreen() && !window.is_simple_fullscreen(),
                 |title_bar| {

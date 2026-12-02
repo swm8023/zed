@@ -225,11 +225,11 @@ mod bundled_themes {
     }
 
     impl SyntaxTheme {
-        /// Load the "One Dark" syntax theme from the bundled theme JSON.
+        /// Load the built-in dark syntax theme.
         pub fn one_dark() -> Arc<Self> {
             load_theme(
-                include_str!("../../../assets/themes/one/one.json"),
-                "One Dark",
+                include_str!("../../../assets/themes/vscode/vscode.json"),
+                "Dark 2026",
             )
         }
     }

@@ -436,28 +436,10 @@ This example makes comments italic and changes the color of strings:
 }
 ```
 
-### Selecting and Customizing Themes
+### Switching Themes
 
-Change your theme:
-
-1. Use the theme selector ({#kb theme_selector::Toggle})
-2. Or set it in your `settings.json`:
-
-```json [settings]
-"theme": {
-  "mode": "dark",
-  "dark": "One Dark",
-  "light": "GitHub Light"
-}
-```
-
-Create custom themes by creating a JSON file in `~/.config/zed/themes/`. Zed will automatically detect and make available any themes in this directory.
-
-### Using Theme Extensions
-
-Zed supports theme extensions. Browse and install theme extensions from the Extensions panel ({#kb zed::Extensions}).
-
-To create your own theme extension, refer to the [Developing Theme Extensions](./extensions/themes.md) guide.
+Use Zed's title bar theme button to switch between the built-in Dark 2026 and
+Light 2026 themes. See [Themes](./themes.md).
 
 ## Using Language Server Features
 

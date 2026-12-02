@@ -76,17 +76,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'index.html') -Destination (Join-Path $web 'index.html')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'wheelmaker.html') -Destination (Join-Path $web 'wheelmaker.html')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'workspace_state.js') -Destination (Join-Path $web 'workspace_state.js')
-        $builtinThemes = Join-Path $web 'builtin-themes'
-        New-Item -ItemType Directory -Force -Path $builtinThemes | Out-Null
-        foreach ($family in 'ayu', 'gruvbox', 'one') {
-            $themeOutput = Join-Path $builtinThemes $family
-            New-Item -ItemType Directory -Force -Path $themeOutput | Out-Null
-            Copy-Item -LiteralPath (Join-Path $repo "assets/themes/$family/LICENSE") -Destination $themeOutput
-            if ($family -ne 'one') {
-                Copy-Item -LiteralPath (Join-Path $repo "assets/themes/$family/$family.json") -Destination $themeOutput
-            }
-        }
-        Copy-Item -LiteralPath (Join-Path $repo 'assets/themes/LICENSES') -Destination $builtinThemes
+        Get-Content -LiteralPath (Join-Path $repo 'assets/themes/LICENSES'), (Join-Path $repo 'assets/icons/LICENSES') |
+            Set-Content -LiteralPath (Join-Path $web 'appearance-licenses.txt') -Encoding utf8
         & $Node (Join-Path $PSScriptRoot 'pack-web.mjs') $web
         if ($LASTEXITCODE) { throw "Could not compress the Web bundle ($LASTEXITCODE)." }
         Set-Content -LiteralPath (Join-Path $web 'profile.version') -Value '1' -Encoding ascii

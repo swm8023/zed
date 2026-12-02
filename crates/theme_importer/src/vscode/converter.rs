@@ -232,6 +232,11 @@ impl VsCodeThemeConverter {
                 .active_background
                 .as_deref()
                 .map(Into::into),
+            title_bar_inactive_background: vscode_colors
+                .title_bar
+                .inactive_background
+                .as_deref()
+                .map(Into::into),
             toolbar_background: vscode_colors
                 .breadcrumb
                 .background
@@ -312,7 +317,36 @@ impl VsCodeThemeConverter {
                 .foreground
                 .as_deref()
                 .map(Into::into),
-            editor_active_line_number: vscode_colors.editor.foreground.as_deref().map(Into::into),
+            editor_active_line_number: vscode_colors
+                .editor_line_number
+                .active_foreground
+                .as_deref()
+                .map(Into::into),
+            editor_document_highlight_read_background: vscode_colors
+                .editor
+                .word_highlight_background
+                .as_deref()
+                .map(Into::into),
+            editor_document_highlight_write_background: vscode_colors
+                .editor
+                .word_highlight_strong_background
+                .as_deref()
+                .map(Into::into),
+            editor_diff_hunk_added_background: vscode_colors
+                .diff_editor
+                .inserted_line_background
+                .as_deref()
+                .or(vscode_colors
+                    .diff_editor
+                    .inserted_text_background
+                    .as_deref())
+                .map(Into::into),
+            editor_diff_hunk_deleted_background: vscode_colors
+                .diff_editor
+                .removed_line_background
+                .as_deref()
+                .or(vscode_colors.diff_editor.removed_text_background.as_deref())
+                .map(Into::into),
             editor_wrap_guide: vscode_panel_border.as_deref().map(Into::into),
             editor_active_wrap_guide: vscode_panel_border.as_deref().map(Into::into),
             editor_document_highlight_bracket_background: vscode_colors
@@ -321,6 +355,7 @@ impl VsCodeThemeConverter {
                 .as_deref()
                 .map(Into::into),
             terminal_background: vscode_colors.terminal.background.as_deref().map(Into::into),
+            terminal_foreground: vscode_colors.terminal.foreground.as_deref().map(Into::into),
             terminal_ansi_black: vscode_colors.terminal.ansi_black.as_deref().map(Into::into),
             terminal_ansi_bright_black: vscode_colors
                 .terminal

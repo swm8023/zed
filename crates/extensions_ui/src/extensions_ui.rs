@@ -9,8 +9,8 @@ use extension_host::{ExtensionIndexEntry, ExtensionManifest, ExtensionStore};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
-    Action, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable,
-    Task, TextStyle, UniformListScrollHandle, WeakEntity, Window, actions, point, uniform_list,
+    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable, Task, TextStyle,
+    UniformListScrollHandle, Window, actions, point, uniform_list,
 };
 use picker::{Picker, PickerDelegate};
 use project::DirectoryLister;
@@ -99,16 +99,20 @@ pub fn init(cx: &mut App) {
         workspace
             .register_action(
                 move |workspace, action: &zed_actions::Extensions, window, cx| {
-                    let provides_filter = action.category_filter.map(|category| match category {
-                        ExtensionCategoryFilter::Themes => ExtensionProvides::Themes,
-                        ExtensionCategoryFilter::IconThemes => ExtensionProvides::IconThemes,
-                        ExtensionCategoryFilter::Languages => ExtensionProvides::Languages,
-                        ExtensionCategoryFilter::Grammars => ExtensionProvides::Grammars,
-                        ExtensionCategoryFilter::LanguageServers => {
-                            ExtensionProvides::LanguageServers
-                        }
-                        ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
-                        ExtensionCategoryFilter::DebugAdapters => ExtensionProvides::DebugAdapters,
+                    let provides_filter = action.category_filter.and_then(|category| {
+                        Some(match category {
+                            ExtensionCategoryFilter::Themes
+                            | ExtensionCategoryFilter::IconThemes => return None,
+                            ExtensionCategoryFilter::Languages => ExtensionProvides::Languages,
+                            ExtensionCategoryFilter::Grammars => ExtensionProvides::Grammars,
+                            ExtensionCategoryFilter::LanguageServers => {
+                                ExtensionProvides::LanguageServers
+                            }
+                            ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
+                            ExtensionCategoryFilter::DebugAdapters => {
+                                ExtensionProvides::DebugAdapters
+                            }
+                        })
                     });
 
                     let existing = workspace
@@ -129,13 +133,8 @@ pub fn init(cx: &mut App) {
 
                         workspace.activate_item(&existing, true, true, window, cx);
                     } else {
-                        let extensions_page = ExtensionsPage::new(
-                            workspace,
-                            provides_filter,
-                            action.id.as_deref(),
-                            window,
-                            cx,
-                        );
+                        let extensions_page =
+                            ExtensionsPage::new(provides_filter, action.id.as_deref(), window, cx);
                         workspace.add_item_to_active_pane(
                             Box::new(extensions_page),
                             None,
@@ -286,7 +285,6 @@ enum MarketplaceResults {
 
 impl ExtensionsPage {
     pub fn new(
-        workspace: &Workspace,
         provides_filter: Option<ExtensionProvides>,
         focus_extension_id: Option<&str>,
         window: &mut Window,
@@ -294,21 +292,19 @@ impl ExtensionsPage {
     ) -> Entity<Self> {
         cx.new(|cx| {
             let extension_store = ExtensionStore::global(cx);
-            let workspace_handle = workspace.weak_handle();
-            cx.observe(&extension_store, |_: &mut Self, _, cx| cx.notify()).detach();
+            cx.observe(&extension_store, |_: &mut Self, _, cx| cx.notify())
+                .detach();
             cx.subscribe_in(
                 &extension_store,
                 window,
-                move |this, _, event, window, cx| match event {
+                move |this, _, event, _, cx| match event {
                     extension_host::Event::ExtensionsUpdated if this.marketplace.is_none() => {
                         this.update_local_search_results(cx)
                     }
-                    extension_host::Event::ExtensionInstalled(id) => {
-                        this.on_extension_installed(workspace_handle.clone(), id, window, cx)
-                    }
                     _ => {}
                 },
-            ).detach();
+            )
+            .detach();
 
             let query_editor = cx.new(|cx| {
                 let mut input = Editor::single_line(window, cx);
@@ -322,7 +318,8 @@ impl ExtensionsPage {
                 if matches!(event, editor::EditorEvent::Edited { .. }) {
                     this.update_search_results(cx);
                 }
-            }).detach();
+            })
+            .detach();
             let mut this = Self {
                 extension_store,
                 provider_registry: GitHostingProviderRegistry::default_global(cx),
@@ -340,7 +337,11 @@ impl ExtensionsPage {
         })
     }
 
-    fn change_provides_filter(&mut self, filter: Option<ExtensionProvides>, cx: &mut Context<Self>) {
+    fn change_provides_filter(
+        &mut self,
+        filter: Option<ExtensionProvides>,
+        cx: &mut Context<Self>,
+    ) {
         self.provides_filter = filter;
         self.update_search_results(cx);
     }
@@ -367,21 +368,28 @@ impl ExtensionsPage {
             let store = self.extension_store.clone();
             self.marketplace = Some(MarketplaceResults::Loading);
             self.marketplace_search_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
                 let result = store
-                    .update(cx, |store, cx| store.fetch_marketplace_extensions(&search, provides, cx))
+                    .update(cx, |store, cx| {
+                        store.fetch_marketplace_extensions(&search, provides, cx)
+                    })
                     .await;
                 this.update(cx, |this, cx| {
                     this.marketplace = Some(match result {
                         Ok(extensions) => MarketplaceResults::Ready(extensions),
                         Err(error) => {
                             log::error!("loading extension catalog: {error:#}");
-                            MarketplaceResults::Failed(format!("Could not load the extension catalog: {error}").into())
+                            MarketplaceResults::Failed(
+                                format!("Could not load the extension catalog: {error}").into(),
+                            )
                         }
                     });
                     this.list.set_offset(point(px(0.), px(0.)));
                     cx.notify();
-                }).ok();
+                })
+                .ok();
             }));
             cx.notify();
         } else {
@@ -406,61 +414,17 @@ impl ExtensionsPage {
                 this.update(cx, |this, cx| {
                     this.install_error = Some(format!("Could not install {id}: {error:#}").into());
                     cx.notify();
-                }).ok();
+                })
+                .ok();
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn focus_extension(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.query_editor.update(cx, |editor, cx| {
             editor.set_text(format!("id:{id}"), window, cx);
         });
-    }
-
-    fn on_extension_installed(
-        &mut self,
-        workspace: WeakEntity<Workspace>,
-        extension_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let extension_store = self.extension_store.read(cx);
-        let themes = extension_store
-            .extension_themes(extension_id)
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
-        if !themes.is_empty() {
-            workspace
-                .update(cx, |_workspace, cx| {
-                    window.dispatch_action(
-                        zed_actions::theme_selector::Toggle {
-                            themes_filter: Some(themes),
-                        }
-                        .boxed_clone(),
-                        cx,
-                    );
-                })
-                .ok();
-            return;
-        }
-
-        let icon_themes = extension_store
-            .extension_icon_themes(extension_id)
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
-        if !icon_themes.is_empty() {
-            workspace
-                .update(cx, |_workspace, cx| {
-                    window.dispatch_action(
-                        zed_actions::icon_theme_selector::Toggle {
-                            themes_filter: Some(icon_themes),
-                        }
-                        .boxed_clone(),
-                        cx,
-                    );
-                })
-                .ok();
-        }
     }
 
     fn update_local_search_results(&mut self, cx: &mut Context<Self>) {
@@ -567,45 +531,63 @@ impl ExtensionsPage {
         let store = self.extension_store.read(cx);
         if let Some(MarketplaceResults::Ready(extensions)) = &self.marketplace {
             let page = cx.weak_entity();
-            return range.filter_map(|index| {
-                let extension = extensions.get(index)?;
-                let id = extension.id.clone();
-                let version = extension.manifest.version.clone();
-                let page = page.clone();
-                Some(ExtensionCard::for_marketplace(
-                    extension,
-                    store.extension_status(&id),
-                    move |cx| {
-                        page.update(cx, |page, cx| {
-                            page.install_from_marketplace(id.clone(), version.clone(), cx);
-                        }).ok();
-                    },
-                ))
-            }).collect();
+            return range
+                .filter_map(|index| {
+                    let extension = extensions.get(index)?;
+                    let id = extension.id.clone();
+                    let version = extension.manifest.version.clone();
+                    let page = page.clone();
+                    Some(ExtensionCard::for_marketplace(
+                        extension,
+                        store.extension_status(&id),
+                        move |cx| {
+                            page.update(cx, |page, cx| {
+                                page.install_from_marketplace(id.clone(), version.clone(), cx);
+                            })
+                            .ok();
+                        },
+                    ))
+                })
+                .collect();
         }
-        range.filter_map(|index| {
-            let extension = self.installed_search_results.get(index)?;
-            let manifest = extension.manifest.clone();
-            let icon = manifest.repository.as_deref()
-                .and_then(|url| parse_git_remote_url(self.provider_registry.clone(), url))
-                .map(|(provider, _)| ui::git_hosting_provider_icon(provider.name().as_str()))
-                .unwrap_or(IconName::Link);
-            let card = if extension.dev {
-                ExtensionCard::for_dev(manifest, store)
-            } else {
-                ExtensionCard::for_installed(manifest, store)
-            };
-            Some(card.repository_icon(icon).context_menu(|id, authors, window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _, _| {
-                    menu.entry("Copy Extension ID", None, move |_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
-                    })
-                    .entry("Copy Author Info", None, move |_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
-                    })
-                }))
-            }))
-        }).collect()
+        range
+            .filter_map(|index| {
+                let extension = self.installed_search_results.get(index)?;
+                let manifest = extension.manifest.clone();
+                let icon = manifest
+                    .repository
+                    .as_deref()
+                    .and_then(|url| parse_git_remote_url(self.provider_registry.clone(), url))
+                    .map(|(provider, _)| ui::git_hosting_provider_icon(provider.name().as_str()))
+                    .unwrap_or(IconName::Link);
+                let card = if extension.dev {
+                    ExtensionCard::for_dev(manifest, store)
+                } else {
+                    ExtensionCard::for_installed(manifest, store)
+                };
+                Some(
+                    card.repository_icon(icon)
+                        .context_menu(|id, authors, window, cx| {
+                            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                                menu.entry("Copy Extension ID", None, move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        id.to_string(),
+                                    ));
+                                })
+                                .entry(
+                                    "Copy Author Info",
+                                    None,
+                                    move |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            authors.to_string(),
+                                        ));
+                                    },
+                                )
+                            }))
+                        }),
+                )
+            })
+            .collect()
     }
 }
 
@@ -777,8 +759,6 @@ impl PickerDelegate for DevExtensionRebuildPickerDelegate {
 impl Render for ExtensionsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let categories = [
-            ExtensionProvides::Themes,
-            ExtensionProvides::IconThemes,
             ExtensionProvides::Languages,
             ExtensionProvides::Grammars,
             ExtensionProvides::LanguageServers,
@@ -802,53 +782,100 @@ impl Render for ExtensionsPage {
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(
-                v_flex().gap_4().pt_4().px_4()
-                    .child(h_flex().justify_between()
-                        .child(Headline::new("Extensions").size(HeadlineSize::Large))
-                        .child(Button::new("install-dev-extension", "Install Dev Extension")
-                            .style(ButtonStyle::Outlined)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(InstallDevExtension), cx)
-                            })))
-                    .child(h_flex().gap_2()
-                        .child(Button::new("installed-tab", "Installed")
-                            .toggle_state(!browsing)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_marketplace(false, window, cx);
-                            })))
-                        .child(Button::new("browse-tab", "Browse Official Extensions")
-                            .toggle_state(browsing)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_marketplace(true, window, cx);
-                            }))))
-                    .child(h_flex().h_8().gap_2().px_2()
-                        .border_1().border_color(cx.theme().colors().border).rounded_md()
-                        .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
-                        .child(div().flex_1().child(self.render_text_input(&self.query_editor, cx))))
-                    .child(h_flex().id("extension-filters").gap_2().overflow_x_scroll()
-                        .children(std::iter::once(None).chain(categories.into_iter().map(Some)).map(|kind| {
-                            let label = kind.map_or("All", extension_provides_label);
-                            Button::new(SharedString::from(label), label)
-                                .toggle_state(self.provides_filter == kind)
-                                .on_click(cx.listener(move |this, _, _, cx| this.change_provides_filter(kind, cx)))
-                        })))
+                v_flex()
+                    .gap_4()
+                    .pt_4()
+                    .px_4()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(Headline::new("Extensions").size(HeadlineSize::Large))
+                            .child(
+                                Button::new("install-dev-extension", "Install Dev Extension")
+                                    .style(ButtonStyle::Outlined)
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(InstallDevExtension), cx)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("installed-tab", "Installed")
+                                    .toggle_state(!browsing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_marketplace(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("browse-tab", "Browse Official Extensions")
+                                    .toggle_state(browsing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_marketplace(true, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .h_8()
+                            .gap_2()
+                            .px_2()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .rounded_md()
+                            .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(self.render_text_input(&self.query_editor, cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("extension-filters")
+                            .gap_2()
+                            .overflow_x_scroll()
+                            .children(
+                                std::iter::once(None)
+                                    .chain(categories.into_iter().map(Some))
+                                    .map(|kind| {
+                                        let label = kind.map_or("All", extension_provides_label);
+                                        Button::new(SharedString::from(label), label)
+                                            .toggle_state(self.provides_filter == kind)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.change_provides_filter(kind, cx)
+                                            }))
+                                    }),
+                            ),
+                    ),
             )
             .child(
-                v_flex().id("extension-list").px_4().size_full().overflow_y_hidden()
-                    .when_some(self.install_error.clone().filter(|_| browsing), |list, error| {
-                        list.child(Label::new(error).color(Color::Error).mt_4())
-                    })
+                v_flex()
+                    .id("extension-list")
+                    .px_4()
+                    .size_full()
+                    .overflow_y_hidden()
+                    .when_some(
+                        self.install_error.clone().filter(|_| browsing),
+                        |list, error| list.child(Label::new(error).color(Color::Error).mt_4()),
+                    )
                     .when(count == 0, |list| list.child(Label::new(status).mt_4()))
                     .when(catalog_failed, |list| {
                         list.child(div().mt_2().child(
-                            Button::new("retry-catalog", "Retry")
-                                .on_click(cx.listener(|this, _, _, cx| this.update_search_results(cx))),
+                            Button::new("retry-catalog", "Retry").on_click(
+                                cx.listener(|this, _, _, cx| this.update_search_results(cx)),
+                            ),
                         ))
                     })
                     .when(count > 0, |list| {
-                        list.child(uniform_list("entries", count, cx.processor(Self::render_extensions))
-                            .flex_grow_1().pb_4().track_scroll(&self.list))
-                            .vertical_scrollbar_for(&self.list, window, cx)
+                        list.child(
+                            uniform_list("entries", count, cx.processor(Self::render_extensions))
+                                .flex_grow_1()
+                                .pb_4()
+                                .track_scroll(&self.list),
+                        )
+                        .vertical_scrollbar_for(&self.list, window, cx)
                     }),
             )
     }

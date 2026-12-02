@@ -8851,6 +8851,10 @@ impl Workspace {
     }
 
     fn toggle_theme_mode(&mut self, _: &ToggleMode, _window: &mut Window, cx: &mut Context<Self>) {
+        if theme_settings::uses_builtin_appearance(cx) {
+            cx.propagate();
+            return;
+        }
         let current_mode = ThemeSettings::get_global(cx).theme.mode();
         let next_mode = match current_mode {
             Some(theme_settings::ThemeAppearanceMode::Light) => {

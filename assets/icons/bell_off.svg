@@ -1,5 +1,1 @@
-<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M10.6667 5.8C10.6667 5.05739 10.3857 4.3452 9.88562 3.8201C9.38552 3.295 8.70724 3 8 3C7.29276 3 6.61448 3.295 6.11438 3.8201C5.61428 4.3452 5.33333 5.05739 5.33333 5.8C5.33333 9.06667 4 10 4 10H7.375" stroke="black" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M6 12.5C6.19692 12.8028 6.48641 13.0554 6.83822 13.2313C7.19004 13.4072 7.59127 13.5 8 13.5C8.40873 13.5 8.80996 13.4072 9.16178 13.2313C9.51359 13.0554 9.80308 12.8028 10 12.5" stroke="black" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M4 3L12.5 11.5" stroke="black" stroke-width="1.2" stroke-linecap="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16"><path d="m5.24 3.12-.7-.7A4.97 4.97 0 0 1 13 6v3.9l.65 1.63L12 9.88V6a4 4 0 0 0-6.76-2.88m9.61 11.73a.5.5 0 0 1-.7 0L12.29 13H10a2 2 0 1 1-4 0H2.5a.5.5 0 0 1-.45-.69L3 9.91V6q.01-1.01.4-1.9L1.15 1.85a.5.5 0 0 1 .7-.7l13 13c.2.2.2.5 0 .7M9 13H7a1 1 0 0 0 1 1 1 1 0 0 0 1-1m2.3-1L4.15 4.87Q4.01 5.41 4 6v4l-.04.18L3.24 12z"/></svg>

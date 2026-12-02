@@ -131,6 +131,8 @@ pub fn git_hosting_provider_icon(provider_name: &str) -> IconName {
 enum IconSource {
     /// An SVG embedded in the Zed binary.
     Embedded(SharedString),
+    /// A glyph from the bundled Seti font and its appearance-dependent color.
+    Seti(char, Hsla),
     /// An image file located at the specified path.
     ///
     /// Currently our SVG renderer is missing support for rendering polychrome SVGs.
@@ -166,7 +168,16 @@ impl Icon {
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
-        let source = if path.starts_with("icons/") {
+        let source = if let Some((glyph, color)) = path
+            .strip_prefix("icons/seti/")
+            .and_then(|path| path.split_once('#'))
+            .and_then(|(glyph, color)| {
+                let glyph = char::from_u32(u32::from_str_radix(glyph, 16).ok()?)?;
+                let color = gpui::rgb(u32::from_str_radix(color, 16).ok()?).into();
+                Some((glyph, color))
+            }) {
+            IconSource::Seti(glyph, color)
+        } else if path.starts_with("icons/") {
             IconSource::Embedded(path)
         } else {
             #[cfg(target_family = "wasm")]
@@ -244,6 +255,20 @@ impl RenderOnce for Icon {
         let color = self.color.color(cx);
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
+            IconSource::Seti(glyph, color) => {
+                return div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(self.size)
+                    .flex_none()
+                    .font_family("seti")
+                    .text_size(self.size)
+                    .line_height(gpui::relative(1.0))
+                    .text_color(color)
+                    .child(glyph.to_string())
+                    .into_any_element();
+            }
             IconSource::ExternalSvg(path) => svg().external_path(path),
             IconSource::External(resource) => {
                 return img(gpui::ImageSource::Resource(resource))

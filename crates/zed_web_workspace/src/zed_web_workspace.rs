@@ -259,7 +259,6 @@ fn initialize(
         cx,
     );
     global_config.load_appearance(cx)?;
-    state.languages.set_theme(cx.theme().clone());
     workspace::init(state.clone(), cx);
     editor::init(cx);
     diagnostics::init(cx);
@@ -272,6 +271,12 @@ fn initialize(
     language_selector::init(cx);
     project_panel::init(cx);
     title_bar::init(cx);
+    state.languages.set_theme(cx.theme().clone());
+    cx.observe_global::<theme::GlobalTheme>({
+        let languages = state.languages.clone();
+        move |cx| languages.set_theme(cx.theme().clone())
+    })
+    .detach();
     git_ui::init(cx);
     cx.observe_new(register_pane_toolbars).detach();
     cx.set_menus([Menu::new("Zed").items([

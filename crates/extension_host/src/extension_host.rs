@@ -671,6 +671,12 @@ impl ExtensionStore {
                                 .iter()
                                 .any(|kind| !kind.is_deprecated()))
                 })
+                .filter_map(|mut extension| {
+                    let features = &mut extension.manifest.provides;
+                    let had_features = !features.is_empty();
+                    features.retain(|kind| !matches!(kind, ExtensionProvides::Themes | ExtensionProvides::IconThemes));
+                    (!had_features || !features.is_empty()).then_some(extension)
+                })
                 .collect())
         })
     }
@@ -737,6 +743,11 @@ impl ExtensionStore {
                 anyhow::ensure!(
                     manifest.id == id && manifest.version == version,
                     "downloaded extension does not match {id} v{version}"
+                );
+                let features = manifest.provides();
+                anyhow::ensure!(
+                    features.is_empty() || features.iter().any(|kind| !matches!(kind, ExtensionProvides::Themes | ExtensionProvides::IconThemes)),
+                    "Theme extensions are unavailable"
                 );
                 fs.rename(
                     &unpacked,
