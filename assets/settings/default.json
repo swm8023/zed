@@ -1019,10 +1019,8 @@
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
-    // Whether to show the git panel button in the status bar.
+    // Whether to show the git panel button in the activity bar.
     "button": true,
-    // Where to dock the git panel. Can be 'left' or 'right'.
-    "dock": "right",
     // Default width of the git panel.
     "default_width": 360,
     // Style of the git status indicator in the panel.
@@ -1030,21 +1028,10 @@
     // Choices: label_color, icon
     // Default: icon
     "status_style": "icon",
-    // Whether to show file icons in the git panel.
+    // Whether to show file icons in the flat list. The tree uses the project panel's file icons.
     //
     // Default: false
     "file_icons": false,
-    // What to show for directories in the git panel.
-    //
-    // 1. A folder icon:
-    //   "icon"
-    // 2. A disclosure chevron:
-    //   "chevron"
-    // 3. A disclosure chevron followed by a folder icon:
-    //   "both"
-    //
-    // Default: icon
-    "folder_indicator": "icon",
     // What branch name to use if `init.defaultBranch` is not set
     //
     // Default: main

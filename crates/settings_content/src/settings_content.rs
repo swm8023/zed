@@ -605,13 +605,11 @@ pub struct GitPanelSettingsContent {
     ///
     /// Default: relative
     pub date_style: Option<GitDateStyle>,
-    /// Whether to show the panel button in the status bar.
+    /// Whether to show the panel button in the activity bar.
     ///
     /// Default: true
     pub button: Option<bool>,
-    /// Where to dock the panel.
-    ///
-    /// Default: right (Agentic layout), left (Classic layout)
+    /// Legacy setting. The Git panel opens in the left dock.
     pub dock: Option<DockPosition>,
     /// Default width of the panel in pixels.
     ///
@@ -622,14 +620,12 @@ pub struct GitPanelSettingsContent {
     /// Default: icon
     pub status_style: Option<StatusStyle>,
 
-    /// Whether to show file icons in the git panel.
+    /// Whether to show file icons in the flat list. The tree uses the project panel's file icons.
     ///
     /// Default: false
     pub file_icons: Option<bool>,
 
-    /// What to show for directories in the git panel.
-    ///
-    /// Default: icon
+    /// Legacy setting. The tree uses `project_panel.folder_indicator`.
     pub folder_indicator: Option<FolderIndicator>,
 
     /// How and when the scrollbar should be displayed.

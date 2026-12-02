@@ -6407,11 +6407,9 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 {
   "git_panel": {
     "button": true,
-    "dock": "right",
     "default_width": 360,
     "status_style": "icon",
     "file_icons": false,
-    "folder_indicator": "icon",
     "fallback_branch_name": "main",
     "sort_by": "path",
     "group_by": "status",
@@ -6432,12 +6430,10 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 
 **Options**
 
-- `button`: Whether to show the git panel button in the status bar
-- `dock`: Where to dock the git panel. Can be `left` or `right`
+- `button`: Whether to show the Git panel button in the activity bar
 - `default_width`: Default width of the git panel
 - `status_style`: How to display git status. Can be `label_color` or `icon`
-- `file_icons`: Whether to show file icons in the git panel
-- `folder_indicator`: What to show for directories in the git panel. Can be `icon`, `chevron`, or `both`
+- `file_icons`: Whether to show file icons in the flat list. The tree uses the project panel's file icons and folder indicators.
 - `fallback_branch_name`: What branch name to use if `init.defaultBranch` is not set
 - `sort_by`: How to sort entries in the git panel. Can be `path` or `name`
 - `group_by`: How to group entries in the git panel. Can be `none` or `status`

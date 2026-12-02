@@ -26,7 +26,7 @@ Setting `file_scan_depth` to `0` turns deferred activation off: every discovered
 
 The Git Panel shows the state of your working tree and Git's staging area.
 
-You can open the Git Panel using {#action git_panel::ToggleFocus}, or by clicking the Git icon in the status bar.
+You can open the Git Panel using {#action git_panel::ToggleFocus} or by clicking the Git icon below Search in the left activity bar.
 
 In the panel you can see the state of your project at a glance: which repository and branch are active, what files have changed and the current staging state of each file.
 
@@ -36,16 +36,12 @@ Zed monitors your repository so that changes you make on the command line are in
 
 Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to customize Git behavior. Settings are spread across two pages:
 
-- **Panels > Git Panel**: Panel position, tree vs flat view, status display style
+- **Panels > Git Panel**: Activity bar button, tree vs flat view, status display style
 - **Version Control**: Gutter indicators, inline blame, hunk styles
 
-#### Moving the Git Panel
+#### Changes View
 
-By default, the Git Panel docks on the left. Go to **Panels > Git Panel** and change **Git Panel Dock** to move it to the right or bottom.
-
-#### Switching to Tree View
-
-The Git Panel shows a flat list of changed files by default. To see files organized by folder hierarchy instead, toggle **Tree View** in the panel's context menu, or enable it in **Panels > Git Panel**.
+The Changes view shows changed files in a tree by default. It follows the project panel's file icons, folder indicators, indentation, and indent guide settings. Toggle **Tree View** in the panel's context menu or in **Panels > Git Panel** to switch between the tree and flat list.
 
 #### Inline Blame
 

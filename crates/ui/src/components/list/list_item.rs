@@ -6,6 +6,8 @@ use smallvec::SmallVec;
 
 use crate::{Disclosure, prelude::*};
 
+pub const FILE_TREE_LABEL_SIZE: LabelSize = LabelSize::Custom(rems(15. / 16.));
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Default)]
 pub enum ListItemSpacing {
     #[default]

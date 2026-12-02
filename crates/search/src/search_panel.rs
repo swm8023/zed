@@ -582,7 +582,7 @@ impl Panel for SearchPanel {
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some("Search")
     }
-    fn activity_bar_entry(&self) -> Option<(IconName, &'static str)> {
+    fn activity_bar_entry(&self, _: &App) -> Option<(IconName, &'static str)> {
         Some((IconName::MagnifyingGlass, "Search"))
     }
     fn toggle_action(&self) -> Box<dyn Action> {

@@ -70,7 +70,7 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     }
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
-    fn activity_bar_entry(&self) -> Option<(ui::IconName, &'static str)> {
+    fn activity_bar_entry(&self, _cx: &App) -> Option<(ui::IconName, &'static str)> {
         None
     }
     fn toggle_action(&self) -> Box<dyn Action>;
@@ -236,7 +236,7 @@ where
     }
 
     fn activity_bar_entry(&self, cx: &App) -> Option<(ui::IconName, &'static str)> {
-        self.read(cx).activity_bar_entry()
+        self.read(cx).activity_bar_entry(cx)
     }
 
     fn toggle_action(&self, _: &Window, cx: &App) -> Box<dyn Action> {
@@ -1037,7 +1037,7 @@ impl Dock {
             };
             let tooltip_action = action.boxed_clone();
             let focus_handle = self.panel_button_focus_handle(window, cx);
-            IconButton::new(label, icon)
+            let button = IconButton::new(label, icon)
                 .size(ButtonSize::Large)
                 .width(rems(2.5))
                 .icon_size(IconSize::Custom(rems(1.5)))
@@ -1048,7 +1048,15 @@ impl Dock {
                 .on_click(move |_, window, cx| {
                     window.focus(&focus_handle, cx);
                     window.dispatch_action(action.boxed_clone(), cx);
-                })
+                });
+            let count = entry
+                .panel
+                .icon_label(window, cx)
+                .and_then(|label| label.parse::<usize>().ok());
+            div()
+                .relative()
+                .child(button)
+                .when_some(count, |this, count| this.child(CountBadge::new(count)))
         });
 
         Some(

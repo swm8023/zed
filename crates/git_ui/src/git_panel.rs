@@ -49,11 +49,11 @@ use git::{
     ToggleFillCommitEditor, TrashUntrackedFiles, UnstageAll, ViewFile, parse_git_remote_url,
 };
 use gpui::{
-    AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, ClickEvent, ClipboardItem,
-    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy,
-    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
-    deferred, list, uniform_list,
+    AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, Bounds, ClickEvent,
+    ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel,
+    ScrollStrategy, Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity,
+    actions, anchored, deferred, list, point, size, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -73,8 +73,8 @@ use project::{
 
 use serde::{Deserialize, Serialize};
 use settings::{
-    GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy, Settings,
-    SettingsStore, StatusStyle, update_settings_file,
+    GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy,
+    ProjectPanelIndentGuideVisibility, Settings, SettingsStore, StatusStyle, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -110,11 +110,7 @@ use zed_actions::{
 const GIT_PANEL_KEY: &str = "GitPanel";
 pub(crate) const WEB_GIT_READ_ONLY: bool = cfg!(target_family = "wasm");
 const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
-// TODO: We should revise this part. It seems the indentation width is not aligned with the one in project panel
-const TREE_INDENT: f32 = 16.0;
 const MAX_HISTORY_TAG_CHIPS: usize = 3;
-// Horizontal offset that aligns the tree indent guides with the row icon column.
-const INDENT_GUIDE_LEFT_OFFSET: gpui::Pixels = gpui::px(19.);
 
 actions!(
     git_panel,
@@ -1265,6 +1261,7 @@ pub struct GitPanel {
     scroll_handle: UniformListScrollHandle,
     max_width_item_index: Option<usize>,
     selected_entry: Option<usize>,
+    changes_tree_hovered: bool,
     marked_entries: HashSet<TreeKey>,
     marked_directories: HashSet<TreeKey>,
     mark_range_gesture: Option<MarkRangeGesture>,
@@ -1487,7 +1484,12 @@ impl GitPanel {
             let mut was_group_by = GitPanelSettings::get_global(cx).group_by;
             let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
             let mut was_file_icons = GitPanelSettings::get_global(cx).file_icons;
-            let mut was_folder_indicator = GitPanelSettings::get_global(cx).folder_indicator;
+            let activity_bar_settings = GitPanelSettings::get_global(cx);
+            let mut was_activity_bar = (
+                activity_bar_settings.button,
+                activity_bar_settings.show_count_badge,
+            );
+            let mut was_tree_style = activity_bar_settings.tree_style;
             let mut was_diff_stats = GitPanelSettings::get_global(cx).diff_stats;
             let mut was_commit_editor = GitPanelSettings::get_global(cx).commit_editor;
             let mut was_date_style = GitPanelSettings::get_global(cx).date_style;
@@ -1498,7 +1500,8 @@ impl GitPanel {
                 let group_by = settings.group_by;
                 let tree_view = settings.tree_view;
                 let file_icons = settings.file_icons;
-                let folder_indicator = settings.folder_indicator;
+                let tree_style = settings.tree_style;
+                let activity_bar = (settings.button, settings.show_count_badge);
                 let diff_stats = settings.diff_stats;
                 let commit_editor = settings.commit_editor;
                 let date_style = settings.date_style;
@@ -1512,6 +1515,7 @@ impl GitPanel {
                     }
                 }
                 if tree_view != was_tree_view {
+                    this.changes_tree_hovered = false;
                     match (&mut this.view_mode, tree_view) {
                         (GitPanelViewMode::Tree(state), false) => {
                             this.tree_expanded_dirs = state.expanded_dirs.clone();
@@ -1537,7 +1541,8 @@ impl GitPanel {
                     this.update_visible_entries(window, cx);
                 }
                 if file_icons != was_file_icons
-                    || folder_indicator != was_folder_indicator
+                    || tree_style != was_tree_style
+                    || activity_bar != was_activity_bar
                     || date_style != was_date_style
                     || date_format != was_date_format
                 {
@@ -1547,7 +1552,8 @@ impl GitPanel {
                 was_group_by = group_by;
                 was_tree_view = tree_view;
                 was_file_icons = file_icons;
-                was_folder_indicator = folder_indicator;
+                was_tree_style = tree_style;
+                was_activity_bar = activity_bar;
                 was_diff_stats = diff_stats;
                 was_commit_editor = commit_editor;
                 was_date_style = date_style;
@@ -1642,6 +1648,7 @@ impl GitPanel {
                 scroll_handle,
                 max_width_item_index: None,
                 selected_entry: None,
+                changes_tree_hovered: false,
                 marked_entries: HashSet::default(),
                 marked_directories: HashSet::default(),
                 mark_range_gesture: None,
@@ -6159,6 +6166,64 @@ impl GitPanel {
             .collect()
     }
 
+    fn selected_tree_guide(&self) -> Option<(usize, usize)> {
+        let GitPanelViewMode::Tree(state) = &self.view_mode else {
+            return None;
+        };
+        let selected = self.selected_entry?;
+        let row = state.logical_indices.binary_search(&selected).ok()?;
+        let depth = self.entries.get(selected)?.depth();
+        if state
+            .logical_indices
+            .get(row + 1)
+            .and_then(|&index| self.entries.get(index))
+            .is_some_and(|next| next.depth() > depth)
+        {
+            Some((row + 1, depth))
+        } else {
+            Some((row, depth.checked_sub(1)?))
+        }
+    }
+
+    fn render_tree_guides(
+        &self,
+        params: ui::RenderIndentGuideParams,
+        show_all_guides: bool,
+    ) -> SmallVec<[ui::RenderedIndentGuide; 12]> {
+        let selected_guide = self.selected_tree_guide();
+        params
+            .indent_guides
+            .into_iter()
+            .filter_map(|layout| {
+                let is_active = selected_guide.is_some_and(|(row, depth)| {
+                    layout.offset.x == depth
+                        && (layout.offset.y..layout.offset.y + layout.length).contains(&row)
+                });
+                if !show_all_guides && !is_active {
+                    return None;
+                }
+                let inset = if layout.continues_offscreen {
+                    px(0.)
+                } else {
+                    px(4.)
+                };
+                Some(ui::RenderedIndentGuide {
+                    bounds: Bounds::new(
+                        point(
+                            layout.offset.x * params.indent_size
+                                + ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET,
+                            layout.offset.y * params.item_height + inset,
+                        ),
+                        size(px(1.), layout.length * params.item_height - inset * 2.),
+                    ),
+                    layout,
+                    is_active,
+                    hitbox: None,
+                })
+            })
+            .collect()
+    }
+
     fn status_width_estimate(
         tree_view: bool,
         entry: &GitStatusEntry,
@@ -7366,6 +7431,7 @@ impl GitPanel {
         }
         self.changes_file_diff_task = None;
         self.active_tab = tab;
+        self.changes_tree_hovered = false;
         self.activation_focus_handle(cx).focus(window, cx);
         match tab {
             GitPanelTab::History => {
@@ -8120,8 +8186,22 @@ impl GitPanel {
         };
         let repo = repo.downgrade();
         let show_checkbox = !self.is_branch_mode();
+        let tree_style = GitPanelSettings::get_global(cx).tree_style;
+        let guide_visibility = tree_style.indent_guides;
+        use ProjectPanelIndentGuideVisibility::{Always, Never, OnHover};
+        let show_all_guides = guide_visibility == Always
+            || (guide_visibility == OnHover && self.changes_tree_hovered);
 
         v_flex()
+            .id("git-changes-list")
+            .when(is_tree_view && guide_visibility == OnHover, |list| {
+                list.on_hover(cx.listener(|this, hovered, _, cx| {
+                    if this.changes_tree_hovered != *hovered {
+                        this.changes_tree_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+            })
             .flex_1()
             .size_full()
             .overflow_hidden()
@@ -8210,14 +8290,22 @@ impl GitPanel {
                                 items
                             }),
                         )
-                        .when(is_tree_view, |list| {
+                        .when(is_tree_view && guide_visibility != Never, |list| {
                             list.with_decoration(
-                                ui::indent_guides(px(TREE_INDENT), IndentGuideColors::panel(cx))
-                                    .with_left_offset(INDENT_GUIDE_LEFT_OFFSET)
+                                ui::indent_guides(
+                                    tree_style.indent_size,
+                                    IndentGuideColors::panel(cx),
+                                )
                                     .with_compute_indents_fn(
                                         cx.entity(),
                                         |this, range, _window, _cx| {
                                             this.compute_visible_depths(range)
+                                        },
+                                    )
+                                    .with_render_fn(
+                                        cx.entity(),
+                                        move |this, params, _, _| {
+                                            this.render_tree_guides(params, show_all_guides)
                                         },
                                     ),
                             )
@@ -8248,11 +8336,17 @@ impl GitPanel {
     }
 
     fn entry_label(&self, label: impl Into<SharedString>, color: Color) -> Label {
-        Label::new(label.into()).single_line().color(color)
+        Label::new(label.into())
+            .size(ui::FILE_TREE_LABEL_SIZE)
+            .single_line()
+            .color(color)
     }
 
     fn list_item_height(&self) -> Rems {
-        rems(1.75)
+        match self.view_mode {
+            GitPanelViewMode::Tree(_) => rems(1.625),
+            GitPanelViewMode::Flat => rems(1.75),
+        }
     }
 
     fn render_list_header(
@@ -8659,6 +8753,7 @@ impl GitPanel {
     ) -> AnyElement {
         let settings = GitPanelSettings::get_global(cx);
         let tree_view = settings.tree_view;
+        let tree_style = settings.tree_style;
         let path_style = self.project.read(cx).path_style(cx);
         let git_path_style = ProjectSettings::get_global(cx).git.path_style;
         let display_name = entry.display_name(path_style);
@@ -8667,7 +8762,12 @@ impl GitPanel {
         let marked = self.row_is_marked(ix);
         let status_style = settings.status_style;
         let status = entry.status;
-        let file_icon = if settings.file_icons {
+        let show_file_icons = if tree_view {
+            tree_style.file_icons
+        } else {
+            settings.file_icons
+        };
+        let file_icon = if show_file_icons {
             FileIcons::get_icon(entry.repo_path.as_std_path(), cx)
         } else {
             None
@@ -8753,17 +8853,26 @@ impl GitPanel {
         let dragged_icon = file_icon.clone();
         let dragged_filename: SharedString = display_name.clone().into();
 
-        let folder_indicator = settings.folder_indicator;
+        let folder_indicator = tree_style.folder_indicator;
         let name_row = h_flex()
             .min_w_0()
             .flex_1()
-            .gap_1()
-            .when(settings.file_icons, |this| {
+            .when(tree_view, |this| this.gap(DynamicSpacing::Base06.rems(cx)))
+            .when(!tree_view, |this| this.gap_1())
+            .when(tree_view || show_file_icons, |this| {
                 let icon = file_icon
                     .map(Icon::from_path)
                     .unwrap_or_else(|| Icon::new(IconName::File))
-                    .size(IconSize::Small)
+                    .size(if tree_view {
+                        IconSize::Medium
+                    } else {
+                        IconSize::Small
+                    })
                     .color(Color::Muted);
+                let icon = div()
+                    .flex_none()
+                    .when(!show_file_icons, |this| this.invisible())
+                    .child(icon);
                 let reserves_chevron_slot =
                     tree_view && folder_indicator.shows_chevron() && folder_indicator.shows_icon();
                 if reserves_chevron_slot {
@@ -8773,7 +8882,7 @@ impl GitPanel {
                             .gap_0p5()
                             .child(
                                 h_flex()
-                                    .size(IconSize::Small.rems())
+                                    .size(IconSize::Medium.rems())
                                     .invisible()
                                     .flex_none(),
                             )
@@ -8783,12 +8892,13 @@ impl GitPanel {
                     this.child(icon)
                 }
             })
-            .when(status_style != StatusStyle::LabelColor, |el| {
-                el.child(git_status_icon(status))
-            })
+            .when(
+                !tree_view && status_style != StatusStyle::LabelColor,
+                |el| el.child(git_status_icon(status)),
+            )
             .map(|this| {
                 if tree_view {
-                    this.pl(px(depth as f32 * TREE_INDENT)).child(
+                    this.pl(depth as f32 * tree_style.indent_size).child(
                         self.entry_label(display_name, label_color)
                             .when(status.is_deleted(), Label::strikethrough)
                             .truncate(),
@@ -8812,7 +8922,8 @@ impl GitPanel {
             .id(id)
             .h(self.list_item_height())
             .w_full()
-            .pl_2p5()
+            .when(tree_view, |this| this.pl(DynamicSpacing::Base06.rems(cx)))
+            .when(!tree_view, |this| this.pl_2p5())
             .pr_1()
             .gap_1p5()
             .border_1()
@@ -8829,6 +8940,10 @@ impl GitPanel {
                     .flex_1()
                     .overflow_hidden()
                     .child(name_row),
+            )
+            .when(
+                tree_view && status_style != StatusStyle::LabelColor,
+                |this| this.child(git_status_icon(status)),
             )
             .when(GitPanelSettings::get_global(cx).diff_stats, |el| {
                 el.when_some(entry.diff_stat, move |this, stat| {
@@ -8987,7 +9102,8 @@ impl GitPanel {
         };
 
         let settings = GitPanelSettings::get_global(cx);
-        let folder_indicator = settings.folder_indicator;
+        let tree_style = settings.tree_style;
+        let folder_indicator = tree_style.folder_indicator;
         let folder_indicators = FileIcons::get_folder_indicators(
             folder_indicator,
             entry.expanded,
@@ -9024,14 +9140,14 @@ impl GitPanel {
 
         let name_row = h_flex()
             .min_w_0()
-            .gap_1()
-            .pl(px(entry.depth as f32 * TREE_INDENT))
+            .gap(DynamicSpacing::Base06.rems(cx))
+            .pl(entry.depth as f32 * tree_style.indent_size)
             .child(h_flex().flex_none().gap_0p5().children({
                 let render_indicator = |themed: Option<SharedString>, fallback: IconName| {
                     themed
                         .map(Icon::from_path)
                         .unwrap_or_else(|| Icon::new(fallback))
-                        .size(IconSize::Small)
+                        .size(IconSize::Medium)
                         .color(Color::Muted)
                 };
 
@@ -9050,13 +9166,19 @@ impl GitPanel {
                 }
                 indicators
             }))
-            .child(self.entry_label(entry.name.clone(), label_color).truncate());
+            .child(
+                self.entry_label(entry.name.clone(), label_color)
+                    .when(tree_style.bold_folder_labels, |label| {
+                        label.weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .truncate(),
+            );
         h_flex()
             .id(id)
             .h(self.list_item_height())
             .min_w_0()
             .w_full()
-            .pl_2p5()
+            .pl(DynamicSpacing::Base06.rems(cx))
             .pr_1()
             .gap_1p5()
             .justify_between()
@@ -9541,6 +9663,12 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
+    fn set_active(&mut self, active: bool, _: &mut Window, _: &mut Context<Self>) {
+        if !active {
+            self.changes_tree_hovered = false;
+        }
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.active_tab == GitPanelTab::Changes
             && !self.commit_editor_collapsed
@@ -9560,19 +9688,15 @@ impl Panel for GitPanel {
         GIT_PANEL_KEY
     }
 
-    fn position(&self, _: &Window, cx: &App) -> DockPosition {
-        GitPanelSettings::get_global(cx).dock
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Left
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
-        matches!(position, DockPosition::Left | DockPosition::Right)
+        position == DockPosition::Left
     }
 
-    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
-        settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
-            settings.git_panel.get_or_insert_default().dock = Some(position.into())
-        });
-    }
+    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
 
     fn default_size(&self, _: &Window, cx: &App) -> Pixels {
         GitPanelSettings::get_global(cx).default_width
@@ -9586,6 +9710,12 @@ impl Panel for GitPanel {
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
         Some("Git Panel")
+    }
+
+    fn activity_bar_entry(&self, cx: &App) -> Option<(IconName, &'static str)> {
+        GitPanelSettings::get_global(cx)
+            .button
+            .then_some((IconName::GitBranch, "Git"))
     }
 
     fn icon_label(&self, _: &Window, cx: &App) -> Option<String> {
@@ -10691,6 +10821,55 @@ mod tests {
         cx.run_until_parked();
 
         assert_editor_opened_with_path(&workspace, Path::new("untracked"), &mut cx);
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_uses_left_dock_with_legacy_right_setting(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().dock =
+                        Some(settings::DockPosition::Right);
+                });
+            });
+        });
+
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "changed.txt": "changed" }),
+            &[("changed.txt", StatusCode::Modified)],
+        )
+        .await;
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            assert_eq!(
+                panel.read(cx).activity_bar_entry(cx),
+                Some((IconName::GitBranch, "Git"))
+            );
+            assert!(!panel.read(cx).position_is_valid(DockPosition::Right));
+            assert_eq!(
+                workspace.left_dock().read(cx).panel::<GitPanel>(),
+                Some(panel)
+            );
+            assert!(
+                workspace
+                    .right_dock()
+                    .read(cx)
+                    .panel::<GitPanel>()
+                    .is_none()
+            );
+        });
+        cx.update(|window, cx| window.dispatch_action(ToggleFocus.boxed_clone(), cx));
+        workspace.read_with(&cx, |workspace, cx| {
+            let dock = workspace.left_dock().read(cx);
+            assert!(dock.is_open());
+            assert_eq!(
+                dock.active_panel().map(|panel| panel.panel_key()),
+                Some(GIT_PANEL_KEY)
+            );
+        });
     }
 
     #[gpui::test]
@@ -15143,14 +15322,14 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.dispatch_action(ActivatePaneRight);
+        cx.dispatch_action(ActivatePaneLeft);
         cx.run_until_parked();
 
         let history_panel_was_focused = panel.update_in(&mut cx, |panel, window, cx| {
             panel.focus_handle.contains_focused(window, cx)
         });
 
-        cx.dispatch_action(ActivatePaneLeft);
+        cx.dispatch_action(ActivatePaneRight);
         cx.run_until_parked();
 
         let center_item_is_focused = center_item.update_in(&mut cx, |center_item, window, cx| {
@@ -15158,7 +15337,7 @@ mod tests {
         });
         assert!(
             history_panel_was_focused && center_item_is_focused,
-            "pane navigation should focus the History panel after moving right and restore the center item after moving left; History panel focused after moving right: {history_panel_was_focused}, center item focused after moving left: {center_item_is_focused}"
+            "Moving left should focus Git History ({history_panel_was_focused}), and moving right should restore the center item ({center_item_is_focused})"
         );
     }
 

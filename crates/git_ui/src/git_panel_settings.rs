@@ -4,25 +4,32 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
     FolderIndicator, GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy,
-    IntoGpui, RegisterSetting, Settings, StatusStyle,
+    IntoGpui, ProjectPanelIndentGuideVisibility, RegisterSetting, Settings, StatusStyle,
 };
 use ui::scrollbars::{ScrollbarVisibility, ShowScrollbar};
-use workspace::dock::DockPosition;
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ScrollbarSettings {
     pub show: Option<ShowScrollbar>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChangesTreeStyle {
+    pub file_icons: bool,
+    pub folder_indicator: FolderIndicator,
+    pub bold_folder_labels: bool,
+    pub indent_size: Pixels,
+    pub indent_guides: ProjectPanelIndentGuideVisibility,
+}
+
 #[derive(Debug, Clone, PartialEq, RegisterSetting)]
 pub struct GitPanelSettings {
     pub date_style: settings::GitDateStyle,
     pub button: bool,
-    pub dock: DockPosition,
     pub default_width: Pixels,
     pub status_style: StatusStyle,
     pub file_icons: bool,
-    pub folder_indicator: FolderIndicator,
+    pub(crate) tree_style: ChangesTreeStyle,
     pub scrollbar: ScrollbarSettings,
     pub fallback_branch_name: String,
     pub sort_by: GitPanelSortBy,
@@ -60,14 +67,20 @@ impl ScrollbarVisibility for GitPanelScrollbarAccessor {
 impl Settings for GitPanelSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let git_panel = content.git_panel.clone().unwrap();
+        let project_panel = content.project_panel.as_ref().unwrap();
         Self {
             date_style: git_panel.date_style.unwrap(),
             button: git_panel.button.unwrap(),
-            dock: git_panel.dock.unwrap().into(),
             default_width: git_panel.default_width.unwrap().into_gpui(),
             status_style: git_panel.status_style.unwrap(),
             file_icons: git_panel.file_icons.unwrap(),
-            folder_indicator: git_panel.folder_indicator.unwrap(),
+            tree_style: ChangesTreeStyle {
+                file_icons: project_panel.file_icons.unwrap(),
+                folder_indicator: project_panel.folder_indicator.unwrap(),
+                bold_folder_labels: project_panel.bold_folder_labels.unwrap(),
+                indent_size: project_panel.indent_size.unwrap().into_gpui(),
+                indent_guides: project_panel.indent_guides.unwrap().show.unwrap(),
+            },
             scrollbar: ScrollbarSettings {
                 show: git_panel
                     .scrollbar

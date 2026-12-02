@@ -6826,7 +6826,7 @@ impl ProjectPanel {
                                 None => this.child(
                                     Label::new(file_name)
                                         .single_line()
-                                        .size(LabelSize::Custom(rems(15. / 16.)))
+                                        .size(ui::FILE_TREE_LABEL_SIZE)
                                         .color(filename_text_color)
                                         .when(
                                             settings.bold_folder_labels && kind.is_dir(),
@@ -7009,7 +7009,7 @@ impl ProjectPanel {
                         .child(
                             Label::new(component)
                                 .single_line()
-                                .size(LabelSize::Custom(rems(15. / 16.)))
+                                .size(ui::FILE_TREE_LABEL_SIZE)
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
                                     this.weight(FontWeight::SEMIBOLD)
@@ -7108,7 +7108,7 @@ impl ProjectPanel {
             .child(
                 Label::new(delimiter.clone())
                     .single_line()
-                    .size(LabelSize::Custom(rems(15. / 16.)))
+                    .size(ui::FILE_TREE_LABEL_SIZE)
                     .color(filename_text_color),
             )
     }
@@ -8319,7 +8319,7 @@ impl Panel for ProjectPanel {
         Some("Project Panel")
     }
 
-    fn activity_bar_entry(&self) -> Option<(IconName, &'static str)> {
+    fn activity_bar_entry(&self, _: &App) -> Option<(IconName, &'static str)> {
         Some((IconName::FileTree, "Explorer"))
     }
 
