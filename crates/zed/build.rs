@@ -64,118 +64,14 @@ fn main() {
             println!("cargo:rustc-link-lib=delayimp");
         }
 
+        #[cfg(windows)]
         if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
-            let out_dir = std::env::var("OUT_DIR").unwrap();
-            let out_dir: &std::path::Path = out_dir.as_ref();
-            let target_dir = std::path::Path::new(&out_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .expect("Failed to find target directory");
-
-            let conpty_dll_target = target_dir.join("conpty.dll");
-            let open_console_target = target_dir.join("OpenConsole.exe");
-
-            // TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-            let conpty_url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg";
-            let nupkg_path = out_dir.join("conpty.nupkg.zip");
-            let extract_dir = out_dir.join("conpty");
-
-            let download_script = format!(
-                "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}'",
-                conpty_url,
-                nupkg_path.display()
-            );
-
-            let download_result = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &download_script,
-                ])
-                .output();
-
-            match download_result {
-                Ok(output) if output.status.success() => {
-                    println!("Downloaded conpty nupkg successfully");
-
-                    let extract_script = format!(
-                        "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                        nupkg_path.display(),
-                        extract_dir.display()
-                    );
-
-                    let extract_result = Command::new("powershell")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &extract_script])
-                        .output();
-
-                    match extract_result {
-                        Ok(output) if output.status.success() => {
-                            let (conpty_dll_source, open_console_source) =
-                                if cfg!(target_arch = "x86_64") {
-                                    (
-                                        extract_dir.join("runtimes/win-x64/native/conpty.dll"),
-                                        extract_dir
-                                            .join("build/native/runtimes/x64/OpenConsole.exe"),
-                                    )
-                                } else {
-                                    (
-                                        extract_dir.join("runtimes/win-arm64/native/conpty.dll"),
-                                        extract_dir
-                                            .join("build/native/runtimes/arm64/OpenConsole.exe"),
-                                    )
-                                };
-
-                            match std::fs::copy(&conpty_dll_source, &conpty_dll_target) {
-                                Ok(_) => {
-                                    println!("Copied conpty.dll to {}", conpty_dll_target.display())
-                                }
-                                Err(e) => println!(
-                                    "cargo::warning=Failed to copy conpty.dll from {}: {}",
-                                    conpty_dll_source.display(),
-                                    e
-                                ),
-                            }
-
-                            match std::fs::copy(&open_console_source, &open_console_target) {
-                                Ok(_) => println!(
-                                    "Copied OpenConsole.exe to {}",
-                                    open_console_target.display()
-                                ),
-                                Err(e) => println!(
-                                    "cargo::warning=Failed to copy OpenConsole.exe from {}: {}",
-                                    open_console_source.display(),
-                                    e
-                                ),
-                            }
-                        }
-                        Ok(output) => {
-                            println!(
-                                "cargo::warning=Failed to extract conpty nupkg: {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "cargo::warning=Failed to run PowerShell for extraction: {}",
-                                e
-                            );
-                        }
-                    }
+            println!("cargo:rerun-if-env-changed=ZED_BUNDLE");
+            if let Err(error) = prepare_conpty() {
+                if std::env::var("ZED_BUNDLE").as_deref() == Ok("true") {
+                    panic!("Failed to prepare ConPTY for the Windows bundle: {error}");
                 }
-                Ok(output) => {
-                    println!(
-                        "cargo::warning=Failed to download conpty nupkg: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                Err(e) => {
-                    println!(
-                        "cargo::warning=Failed to run PowerShell for download: {}",
-                        e
-                    );
-                }
+                println!("cargo::warning=Failed to prepare ConPTY: {error}");
             }
         }
 
@@ -190,6 +86,84 @@ fn main() {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     prepare_app_icon_x11();
+}
+
+#[cfg(windows)]
+fn prepare_conpty() -> Result<(), Box<dyn std::error::Error>> {
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("Missing OUT_DIR")?);
+    let target_dir = out_dir
+        .ancestors()
+        .nth(3)
+        .ok_or("Could not find the target directory from OUT_DIR")?;
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        "arm64"
+    };
+    // PowerShell 7's modules may use .NET APIs unavailable in Windows PowerShell.
+    let output = Command::new("powershell")
+        .env_remove("PSModulePath")
+        .env("ZED_CONPTY_OUT_DIR", &out_dir)
+        .env("ZED_CONPTY_ARCH", arch)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Switch to the stable channel once Microsoft releases v1.26.
+$url = 'https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg'
+$archivePath = Join-Path $env:ZED_CONPTY_OUT_DIR 'conpty.nupkg.zip'
+Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archivePath
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
+try {
+    $arch = $env:ZED_CONPTY_ARCH
+    $paths = @{
+        'conpty.dll' = "runtimes/win-$arch/native/conpty.dll"
+        'OpenConsole.exe' = "build/native/runtimes/$arch/OpenConsole.exe"
+    }
+    foreach ($name in $paths.Keys) {
+        $entry = $archive.GetEntry($paths[$name])
+        if ($null -eq $entry -or $entry.Length -eq 0) {
+            throw "Missing or empty ConPTY archive entry: $($paths[$name])"
+        }
+        $destination = Join-Path $env:ZED_CONPTY_OUT_DIR $name
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
+    }
+} finally {
+    $archive.Dispose()
+}
+"#,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+
+    for filename in ["conpty.dll", "OpenConsole.exe"] {
+        let source = out_dir.join(filename);
+        let destination = target_dir.join(filename);
+        std::fs::copy(&source, &destination).map_err(|error| {
+            format!(
+                "Could not copy {} to {}: {error}",
+                source.display(),
+                destination.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
