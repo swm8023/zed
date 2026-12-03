@@ -5,6 +5,7 @@ mod web_profile;
 mod remote_editing_tests;
 
 pub use headless_project::{HeadlessAppState, HeadlessProject};
+use headless_project::BrowserWorkspaceConfig;
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Subcommand;
@@ -907,7 +908,10 @@ fn run_application(
                     startup_time,
                 },
                 !browser_workspace,
-                browser_workspace,
+                browser_workspace.then(|| BrowserWorkspaceConfig {
+                    host_fs: fs.clone(),
+                    desktop_extensions_dir: paths::extensions_dir().clone(),
+                }),
                 cx,
             )
         });

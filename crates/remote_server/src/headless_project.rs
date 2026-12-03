@@ -9,7 +9,7 @@ use lsp::LanguageServerId;
 use extension::ExtensionHostProxy;
 use extension_host::headless_host::HeadlessExtensionStore;
 use fs::Fs;
-use futures::{channel::oneshot, stream::StreamExt as _};
+use futures::{FutureExt as _, channel::oneshot, future::Shared, stream::StreamExt as _};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, PromptLevel, Task, TaskExt};
 use http_client::HttpClient;
 use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation};
@@ -74,6 +74,12 @@ pub struct HeadlessProject {
     pub kernels: HashMap<String, Child>,
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
+    initial_extensions_ready: Shared<Task<()>>,
+}
+
+pub(crate) struct BrowserWorkspaceConfig {
+    pub host_fs: Arc<dyn Fs>,
+    pub desktop_extensions_dir: PathBuf,
 }
 
 pub struct HeadlessAppState {
@@ -104,7 +110,7 @@ impl HeadlessProject {
     }
 
     pub fn new(state: HeadlessAppState, init_worktree_trust: bool, cx: &mut Context<Self>) -> Self {
-        Self::new_with_scope(state, init_worktree_trust, false, cx)
+        Self::new_with_scope(state, init_worktree_trust, None, cx)
     }
 
     pub(crate) fn new_with_scope(
@@ -118,9 +124,14 @@ impl HeadlessProject {
             startup_time,
         }: HeadlessAppState,
         init_worktree_trust: bool,
-        browser_workspace: bool,
+        browser_workspace: Option<BrowserWorkspaceConfig>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let is_browser_workspace = browser_workspace.is_some();
+        let host_fs = browser_workspace
+            .as_ref()
+            .map(|config| config.host_fs.clone())
+            .unwrap_or_else(|| fs.clone());
         debug_adapter_extension::init(proxy.clone(), cx);
         languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
 
@@ -141,7 +152,7 @@ impl HeadlessProject {
         }
 
         let environment = cx.new(|cx| {
-            let inherited = browser_workspace.then(|| {
+            let inherited = is_browser_workspace.then(|| {
                 std::env::vars()
                     .map(|(key, value)| {
                         let key = if cfg!(windows) && key.eq_ignore_ascii_case("PATH") {
@@ -235,10 +246,10 @@ impl HeadlessProject {
                 fs.clone(),
                 worktree_store.clone(),
                 task_store.clone(),
-                !browser_workspace,
+                !is_browser_workspace,
                 cx,
             );
-            if browser_workspace {
+            if is_browser_workspace {
                 observer.restrict_project_settings();
             }
             observer.shared(REMOTE_SERVER_PROJECT_ID, session.clone(), cx);
@@ -281,13 +292,22 @@ impl HeadlessProject {
         .detach();
 
         let extensions = HeadlessExtensionStore::new(
-            fs.clone(),
+            host_fs,
             http_client.clone(),
             paths::remote_extensions_dir().to_path_buf(),
             proxy,
             node_runtime,
             cx,
         );
+        let initial_extensions_ready = if let Some(config) = browser_workspace {
+            extensions
+                .update(cx, |store, cx| {
+                    store.load_local_extensions(config.desktop_extensions_dir, cx)
+                })
+                .shared()
+        } else {
+            Task::ready(()).shared()
+        };
 
         // local_machine -> ssh handlers
         session.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &worktree_store);
@@ -423,6 +443,7 @@ impl HeadlessProject {
             kernels: Default::default(),
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
+            initial_extensions_ready,
         }
     }
 
@@ -604,6 +625,9 @@ impl HeadlessProject {
         mut cx: AsyncApp,
     ) -> Result<proto::AddWorktreeResponse> {
         use client::ErrorCodeExt;
+        let initial_extensions_ready =
+            this.read_with(&cx, |this, _| this.initial_extensions_ready.clone());
+        initial_extensions_ready.await;
         let fs = this.read_with(&cx, |this, _| this.fs.clone());
         let path = PathBuf::from(shellexpand::tilde(&message.payload.path).to_string());
 
@@ -705,6 +729,9 @@ impl HeadlessProject {
         message: TypedEnvelope<proto::OpenBufferByPath>,
         mut cx: AsyncApp,
     ) -> Result<proto::OpenBufferResponse> {
+        let initial_extensions_ready =
+            this.read_with(&cx, |this, _| this.initial_extensions_ready.clone());
+        initial_extensions_ready.await;
         let worktree_id = WorktreeId::from_proto(message.payload.worktree_id);
         let path = RelPath::from_unix_str(&message.payload.path)?.into();
         let (buffer_store, buffer) = this.update(&mut cx, |this, cx| {

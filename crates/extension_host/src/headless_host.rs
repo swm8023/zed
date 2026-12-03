@@ -248,6 +248,95 @@ impl HeadlessExtensionStore {
         Ok(true)
     }
 
+    pub fn load_local_extensions(
+        &self,
+        desktop_extensions_dir: PathBuf,
+        cx: &Context<Self>,
+    ) -> Task<()> {
+        let operation_lock = self.operation_lock.clone();
+        cx.spawn(async move |store, cx| {
+            let _operation_guard = operation_lock.lock().await;
+            let Ok((fs, wasm_host)) =
+                store.read_with(cx, |store, _cx| (store.fs.clone(), store.wasm_host.clone()))
+            else {
+                return;
+            };
+            let installed_root = desktop_extensions_dir.join("installed");
+            let Ok(mut entries) = fs.read_dir(&installed_root).await else {
+                log::info!(
+                    "No desktop extensions directory found at {}",
+                    installed_root.display()
+                );
+                return;
+            };
+            let mut extension_dirs = Vec::new();
+            while let Some(entry) = entries.next().await {
+                if let Some(path) = entry.log_err() {
+                    extension_dirs.push(path);
+                }
+            }
+            extension_dirs.sort();
+
+            let mut extensions_changed = false;
+            for load_dir in extension_dirs {
+                if !fs.is_dir(&load_dir).await {
+                    continue;
+                }
+                let mut manifest = match ExtensionManifest::load(fs.clone(), &load_dir).await {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        log::warn!(
+                            "Skipping desktop extension at {}: {error:#}",
+                            load_dir.display()
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = manifest.populate_defaults(&load_dir, fs.clone()).await {
+                    log::warn!(
+                        "Skipping desktop extension {} due to invalid layout: {error:#}",
+                        manifest.id
+                    );
+                    continue;
+                }
+                if manifest.languages.is_empty() && !manifest.allow_remote_load() {
+                    continue;
+                }
+                let extension_id = manifest.id.clone();
+                let loaded = match Self::prepare_extension_from_manifest(
+                    fs.clone(),
+                    wasm_host.clone(),
+                    load_dir.clone(),
+                    load_dir,
+                    Arc::new(manifest),
+                    None,
+                    cx,
+                )
+                .await
+                {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        log::warn!("Failed to load desktop extension {extension_id}: {error:#}");
+                        continue;
+                    }
+                };
+                let Ok(removal_tasks) = store.update(cx, |store, cx| {
+                    store.commit_extension(extension_id.clone(), Some(loaded), cx)
+                }) else {
+                    return;
+                };
+                for removal in join_all(removal_tasks).await {
+                    removal.log_err();
+                }
+                extensions_changed = true;
+            }
+
+            if extensions_changed {
+                store.update(cx, |_, cx| notify_extensions_changed(cx)).ok();
+            }
+        })
+    }
+
     async fn prepare_extension(
         fs: Arc<dyn Fs>,
         wasm_host: Arc<WasmHost>,
@@ -259,14 +348,35 @@ impl HeadlessExtensionStore {
     ) -> Result<LoadedExtension> {
         let manifest = Arc::new(ExtensionManifest::load(fs.clone(), &load_dir).await?);
 
-        debug_assert!(!manifest.languages.is_empty() || manifest.allow_remote_load());
-
         anyhow::ensure!(
             manifest.version.as_ref() == extension.version.as_str(),
             "mismatched versions: ({}) != ({})",
             manifest.version,
             extension.version,
         );
+
+        Self::prepare_extension_from_manifest(
+            fs,
+            wasm_host,
+            load_dir,
+            installed_dir,
+            manifest,
+            content_fingerprint,
+            cx,
+        )
+        .await
+    }
+
+    async fn prepare_extension_from_manifest(
+        fs: Arc<dyn Fs>,
+        wasm_host: Arc<WasmHost>,
+        load_dir: PathBuf,
+        installed_dir: PathBuf,
+        manifest: Arc<ExtensionManifest>,
+        content_fingerprint: Option<u64>,
+        cx: &mut AsyncApp,
+    ) -> Result<LoadedExtension> {
+        debug_assert!(!manifest.languages.is_empty() || manifest.allow_remote_load());
 
         let mut languages = Vec::new();
         for language_path in &manifest.languages {
@@ -301,7 +411,7 @@ impl HeadlessExtensionStore {
         }
 
         Ok(LoadedExtension {
-            version: extension.version.as_str().into(),
+            version: manifest.version.clone(),
             languages,
             language_servers,
             debug_adapters,
@@ -805,5 +915,110 @@ fn language_registration_from_config(config: LanguageConfig) -> language::Langua
             }
             .boxed()
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use http_client::FakeHttpClient;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[gpui::test]
+    async fn test_load_local_extensions_loads_applicable_and_skips_theme_and_corrupt(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/desktop-extensions",
+            json!({
+                "installed": {
+                    "custom-lang": {
+                        "extension.toml": r#"
+id = "custom-lang"
+name = "Custom Lang"
+version = "0.1.0"
+schema_version = 1
+"#,
+                        "languages": {
+                            "custom": {
+                                "config.toml": r#"
+name = "CustomLang"
+grammar = "custom"
+path_suffixes = ["cst"]
+"#
+                            }
+                        }
+                    },
+                    "theme-only": {
+                        "extension.toml": r#"
+id = "theme-only"
+name = "Theme Only"
+version = "0.1.0"
+schema_version = 1
+"#,
+                        "themes": {
+                            "dark.json": "{}"
+                        }
+                    },
+                    "broken": {
+                        "extension.toml": "not valid toml {{{"
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let registered_languages = Arc::new(Mutex::new(Vec::<LanguageName>::new()));
+        let proxy = Arc::new(ExtensionHostProxy::new());
+        proxy.register_language_proxy({
+            let registered_languages = registered_languages.clone();
+            struct TestLanguageProxy(Arc<Mutex<Vec<LanguageName>>>);
+            impl ExtensionLanguageProxy for TestLanguageProxy {
+                fn update_languages(
+                    &self,
+                    _languages_to_remove: &[LanguageName],
+                    _grammars_to_remove: &[Arc<str>],
+                    languages_to_register: Vec<language::LanguageRegistration>,
+                ) -> extension::ExtensionLanguagesUpdateOutcome {
+                    let mut guard = self.0.lock().unwrap();
+                    for registration in languages_to_register {
+                        guard.push(registration.name);
+                    }
+                    extension::ExtensionLanguagesUpdateOutcome::default()
+                }
+            }
+            TestLanguageProxy(registered_languages)
+        });
+
+        let store = cx.update(|cx| {
+            HeadlessExtensionStore::new(
+                fs.clone(),
+                FakeHttpClient::with_404_response(),
+                PathBuf::from("/remote-extensions"),
+                proxy,
+                NodeRuntime::unavailable(),
+                cx,
+            )
+        });
+
+        let load_task = store.update(cx, |store, cx| {
+            store.load_local_extensions(PathBuf::from("/desktop-extensions"), cx)
+        });
+        load_task.await;
+
+        let loaded = registered_languages.lock().unwrap().clone();
+        assert_eq!(loaded, vec![LanguageName::new("CustomLang")]);
+        let loaded_ids: Vec<String> = store.read_with(cx, |store, _| {
+            store
+                .loaded_extensions
+                .keys()
+                .map(|id| id.to_string())
+                .collect()
+        });
+        assert_eq!(loaded_ids, vec!["custom-lang".to_owned()]);
     }
 }

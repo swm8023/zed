@@ -77,7 +77,7 @@ Invoke `git-workflow` (`checkpoint`) for Task 1 files (`crates/settings/src/sett
 
 **Acceptance:** In `browser_workspace` mode, `HeadlessExtensionStore` loads all applicable installed desktop extensions (including dev extensions; skipping theme/icon-only extensions and tolerating broken extensions) from `paths::extensions_dir()` using unscoped `host_fs` while keeping `wasm_host` workdir isolated under `paths::remote_extensions_dir().join("work")`. `handle_add_worktree` and `handle_open_buffer_by_path` wait for initial desktop extension loading to complete before running, guaranteeing `clice` is registered before any C++ buffer opens.
 
-- [ ] **Step 1: Write failing tests for local desktop extension loading and startup gating**
+- [x] **Step 1: Write failing tests for local desktop extension loading and startup gating**
 
 Add tests in `crates/extension_host/src/headless_host.rs` verifying `load_local_extensions(extensions_dir, cx)`:
 - loads extensions with `languages` or `allow_remote_load()` (including dev extensions) from `<extensions_dir>/installed/<id>` via `index.json` or directory scan;
@@ -85,12 +85,12 @@ Add tests in `crates/extension_host/src/headless_host.rs` verifying `load_local_
 - logs and skips corrupt extensions while still loading valid sibling extensions.
 Add test in `crates/remote_server/src/remote_editing_tests.rs` verifying that `HeadlessProject` gates `handle_add_worktree` / `handle_open_buffer_by_path` until initial extensions have finished loading.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `cargo test -p extension_host load_local_extensions` and `cargo test -p remote_server waits_for_initial_extensions`
 Expected: FAIL (missing method / no startup gate).
 
-- [ ] **Step 3: Implement desktop extension loading and startup readiness gate**
+- [x] **Step 3: Implement desktop extension loading and startup readiness gate**
 
 1. In `crates/extension_host/src/headless_host.rs`:
    - Add `pub fn load_local_extensions(&self, desktop_extensions_dir: PathBuf, cx: &Context<Self>) -> Task<()>` on `HeadlessExtensionStore`.
@@ -102,17 +102,17 @@ Expected: FAIL (missing method / no startup gate).
    - When `browser_workspace` is true, spawn `extensions.update(cx, |store, cx| store.load_local_extensions(paths::extensions_dir().clone(), cx)).shared()` and store as `initial_extensions_ready: Shared<Task<()>>` on `HeadlessProject` (for non-browser mode, `Task::ready(()).shared()`).
    - In `handle_add_worktree` and `handle_open_buffer_by_path`, clone and `.await` `initial_extensions_ready` before executing worktree/buffer open.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `cargo test -p extension_host load_local_extensions` and `cargo test -p remote_server waits_for_initial_extensions`
 Expected: PASS.
 
-- [ ] **Step 5: Run focused regression checks**
+- [x] **Step 5: Run focused regression checks**
 
 Run: `cargo test -p extension_host headless`
 Expected: PASS.
 
-- [ ] **Step 6: Git checkpoint**
+- [x] **Step 6: Git checkpoint**
 
 Invoke `git-workflow` (`checkpoint`) for Task 2 files.
 

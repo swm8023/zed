@@ -5970,3 +5970,108 @@ fn build_project(ssh: Entity<RemoteClient>, cx: &mut TestAppContext) -> Entity<P
 
     cx.update(|cx| Project::remote(ssh, client, node, languages, fs, false, cx))
 }
+
+#[gpui::test]
+async fn test_browser_workspace_waits_for_initial_extensions(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::Project::init(cx);
+    });
+    init_logger();
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            "sample.cst": "hello"
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/desktop-extensions"),
+        json!({
+            "installed": {
+                "custom-lang": {
+                    "extension.toml": r#"
+id = "custom-lang"
+name = "Custom Lang"
+version = "0.1.0"
+schema_version = 1
+"#,
+                    "languages": {
+                        "custom": {
+                            "config.toml": r#"
+name = "CustomLang"
+grammar = "custom"
+path_suffixes = ["cst"]
+"#
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
+    let http_client = Arc::new(BlockedHttpClient);
+    let node_runtime = NodeRuntime::unavailable();
+    let languages = Arc::new(LanguageRegistry::test(server_cx.executor()));
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let headless = server_cx.new(|cx| {
+        HeadlessProject::new_with_scope(
+            crate::HeadlessAppState {
+                session: ssh_server_client,
+                fs: fs.clone(),
+                http_client,
+                node_runtime,
+                languages: languages.clone(),
+                extension_host_proxy: proxy,
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            Some(crate::headless_project::BrowserWorkspaceConfig {
+                host_fs: fs.clone(),
+                desktop_extensions_dir: PathBuf::from(path!("/desktop-extensions")),
+            }),
+            cx,
+        )
+    });
+
+    let ssh = RemoteClient::connect_mock(opts, cx).await;
+    let project = build_project(ssh, cx);
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open browser workspace");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("sample.cst")), cx)
+        })
+        .await
+        .expect("open buffer");
+    cx.run_until_parked();
+
+    let server_languages = headless.read_with(server_cx, |headless, _| {
+        headless.languages.language_names()
+    });
+    assert!(
+        server_languages.contains(&language::LanguageName::new("CustomLang")),
+        "expected desktop extension language to be loaded before worktree/buffer open, got {server_languages:?}"
+    );
+}
