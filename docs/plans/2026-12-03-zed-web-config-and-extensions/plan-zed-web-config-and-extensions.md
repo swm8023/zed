@@ -181,12 +181,12 @@ Invoke `git-workflow` (`checkpoint`) for Task 3 files.
 
 **Acceptance:** `zed_web_workspace` parses full `settings`, `languages`, and `available_lsp_adapters` from `web-profile` (remaining backward-compatible when `languages`/`available_lsp_adapters` are absent, e.g. with `script/windows-local-web/web_profile.py`), registers lightweight `LanguageConfig` (with `grammar = None` for non-embedded languages while preserving local grammars for `rust`, `go`, `regex`, `gitcommit`, `tsx`), registers dynamic `RemoteLanguageServer(LanguageServerName)` adapters for all language-specific and globally available servers, and registers `semantic_token_rules` in `SettingsStore`.
 
-- [ ] **Step 1: Verify existing `zed_web_workspace` WASM build baseline and `GlobalConfig` schema**
+- [x] **Step 1: Verify existing `zed_web_workspace` WASM build baseline and `GlobalConfig` schema**
 
 Run: `cargo check --target wasm32-unknown-unknown -p zed_web_workspace` (or inspect toolchain/env used in `script/windows-local-web/build.ps1`)
 Record baseline result.
 
-- [ ] **Step 2: Implement `GlobalConfig` language/LSP deserialization and dynamic registration**
+- [x] **Step 2: Implement `GlobalConfig` language/LSP deserialization and dynamic registration**
 
 1. In `crates/zed_web_workspace/src/global_config.rs`:
    - Extend `ConfigContents` / `GlobalConfig` with `#[serde(default)] languages: Vec<WebLanguageEntry>` (`config_toml`, `lsp_adapters`, `semantic_token_rules`) and `#[serde(default)] available_lsp_adapters: Vec<String>`.
@@ -203,12 +203,12 @@ Record baseline result.
      - When `global_config.languages` is empty (legacy profile fallback), keep the existing 5 built-in languages + `rust-analyzer`/`gopls` fallback registration so local dev scripts remain working.
      - Remove the fallback hardcoded `{"inlay_hints":{"enabled":true},...}` override when `global_config.settings` is `None`? Keep `"{}"` (so `assets/settings/default.json` applies identically to desktop when user has no `settings.json`!).
 
-- [ ] **Step 3: Verify `zed_web_workspace` compiles cleanly for `wasm32-unknown-unknown`**
+- [x] **Step 3: Verify `zed_web_workspace` compiles cleanly for `wasm32-unknown-unknown`**
 
 Run: `cargo check --target wasm32-unknown-unknown -p zed_web_workspace` (with required flags if `build-std` / `getrandom_backend="wasm_js"` is needed per `script/windows-local-web/build.ps1`).
 Expected: PASS with zero errors/warnings.
 
-- [ ] **Step 4: Git checkpoint**
+- [x] **Step 4: Git checkpoint**
 
 Invoke `git-workflow` (`checkpoint`) for Task 4 files.
 

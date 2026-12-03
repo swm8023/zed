@@ -10,16 +10,31 @@ use settings::{BaseKeymap, KeymapFile, KeymapFileLoadResult, Settings as _};
 const ASSET_PREFIX: &str = "web-global/";
 
 #[derive(Deserialize)]
+pub struct WebLanguageEntry {
+    pub config_toml: String,
+    #[serde(default)]
+    pub lsp_adapters: Vec<String>,
+    #[serde(default)]
+    pub semantic_token_rules: Option<settings::SemanticTokenRules>,
+}
+
+#[derive(Deserialize)]
 struct ConfigContents {
     settings: Option<String>,
     keymap: Option<String>,
     assets: BTreeMap<String, String>,
+    #[serde(default)]
+    languages: Vec<WebLanguageEntry>,
+    #[serde(default)]
+    available_lsp_adapters: Vec<String>,
 }
 
 pub struct GlobalConfig {
     pub settings: Option<String>,
     pub keymap: Option<String>,
     pub assets: GlobalAssets,
+    pub languages: Vec<WebLanguageEntry>,
+    pub available_lsp_adapters: Vec<String>,
 }
 
 impl GlobalConfig {
@@ -40,6 +55,8 @@ impl GlobalConfig {
             settings: contents.settings,
             keymap: contents.keymap,
             assets: GlobalAssets(Arc::new(assets)),
+            languages: contents.languages,
+            available_lsp_adapters: contents.available_lsp_adapters,
         })
     }
 

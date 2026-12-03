@@ -7,19 +7,21 @@ mod workspace_state;
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
-use futures::{FutureExt as _, channel::oneshot};
+use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
 use gpui::{
     App, AppContext as _, Application, AsyncApp, BorrowAppContext as _, Context, Entity, Menu,
     MenuItem, Window, WindowOptions,
 };
 use language::{
-    LanguageRegistry, LanguageServerName, LspAdapter, LspAdapterDelegate, LspInstaller,
+    LanguageConfig, LanguageQueries, LanguageRegistry, LanguageServerName, LspAdapter,
+    LspAdapterDelegate, LspInstaller,
 };
 use lsp::LanguageServerBinary;
 use project::project_settings::ProjectSettings;
 use remote::RemoteArch;
 use settings::{Settings as _, SettingsStore};
 use theme::ActiveTheme as _;
+use util::ResultExt as _;
 use wasm_bindgen::prelude::*;
 use workspace::{AppState, Workspace, WorkspaceStore};
 
@@ -204,12 +206,7 @@ fn initialize(
     settings::init(cx);
     cx.update_global(|settings: &mut SettingsStore, cx| {
         settings
-            .set_user_settings(
-                global_config.settings.as_deref().unwrap_or(
-                    r#"{"inlay_hints":{"enabled":true},"project_panel":{"dock":"left"}}"#,
-                ),
-                cx,
-            )
+            .set_user_settings(global_config.settings.as_deref().unwrap_or("{}"), cx)
             .result()
     })?;
 
@@ -221,19 +218,95 @@ fn initialize(
     languages.register_web_grammar("regex", || Ok(tree_sitter_regex::LANGUAGE.into()));
     languages.register_web_grammar("gitcommit", || Ok(tree_sitter_gitcommit::LANGUAGE.into()));
     languages.register_web_grammar("tsx", || Ok(tree_sitter_typescript::LANGUAGE_TSX.into()));
-    languages.register_lsp_adapter(
-        grammars::load_config("rust").name,
-        Arc::new(RemoteLanguageServer("rust-analyzer")),
-    );
-    languages.register_lsp_adapter(
-        grammars::load_config("go").name,
-        Arc::new(RemoteLanguageServer("gopls")),
-    );
-    register_language(&languages, "rust");
-    register_language(&languages, "go");
-    register_language(&languages, "regex");
-    register_language(&languages, "gitcommit");
-    register_language(&languages, "tsx");
+    if global_config.languages.is_empty() {
+        languages.register_lsp_adapter(
+            grammars::load_config("rust").name,
+            Arc::new(RemoteLanguageServer(LanguageServerName::new_static(
+                "rust-analyzer",
+            ))),
+        );
+        languages.register_lsp_adapter(
+            grammars::load_config("go").name,
+            Arc::new(RemoteLanguageServer(LanguageServerName::new_static("gopls"))),
+        );
+        register_language(&languages, "rust");
+        register_language(&languages, "go");
+        register_language(&languages, "regex");
+        register_language(&languages, "gitcommit");
+        register_language(&languages, "tsx");
+    } else {
+        for entry in &global_config.languages {
+            let mut config = match LanguageConfig::from_toml(&entry.config_toml) {
+                Ok(config) => config,
+                Err(error) => {
+                    log::warn!("Skipping invalid language config from web-profile: {error:#}");
+                    continue;
+                }
+            };
+            if let Some(rules) = &entry.semantic_token_rules {
+                cx.update_global(|store: &mut SettingsStore, _| {
+                    store.set_language_semantic_token_rules(config.name.0.clone(), rules.clone());
+                });
+            }
+            for adapter in &entry.lsp_adapters {
+                languages.register_lsp_adapter(
+                    config.name.clone(),
+                    Arc::new(RemoteLanguageServer(LanguageServerName::from(
+                        adapter.as_str(),
+                    ))),
+                );
+            }
+            if let Some(asset) = embedded_web_language_asset(config.name.as_ref()) {
+                register_web_language_with_embedded_queries(&languages, config, asset);
+            } else {
+                config.grammar = None;
+                register_lightweight_language(&languages, config);
+            }
+        }
+        for adapter in &global_config.available_lsp_adapters {
+            let name = LanguageServerName::from(adapter.as_str());
+            languages.register_available_lsp_adapter(
+                name.clone(),
+                Arc::new(RemoteLanguageServer(name)),
+            );
+        }
+    }
+    {
+        let languages = languages.clone();
+        let mut subscription = languages.subscribe();
+        let mut prev_language_settings = languages.language_settings();
+        cx.update_global(|settings: &mut SettingsStore, cx| {
+            settings
+                .set_extension_settings(
+                    settings::ExtensionsSettingsContent {
+                        all_languages: prev_language_settings.clone(),
+                    },
+                    cx,
+                )
+                .log_err();
+        });
+        cx.spawn(async move |cx| {
+            while subscription.next().await.is_some() {
+                let language_settings = languages.language_settings();
+                if language_settings != prev_language_settings {
+                    cx.update(|cx| {
+                        cx.update_global(|settings: &mut SettingsStore, cx| {
+                            settings
+                                .set_extension_settings(
+                                    settings::ExtensionsSettingsContent {
+                                        all_languages: language_settings.clone(),
+                                    },
+                                    cx,
+                                )
+                                .log_err();
+                        });
+                    });
+                    prev_language_settings = language_settings;
+                }
+            }
+        })
+        .detach();
+    }
     let state = Arc::new(AppState {
         client: client::Client::production(cx),
         fs,
@@ -347,8 +420,27 @@ fn initialize_pane_toolbar(
     });
 }
 
+fn embedded_web_language_asset(language_name: &str) -> Option<&'static str> {
+    match language_name {
+        "Rust" => Some("rust"),
+        "Go" => Some("go"),
+        "Regex" => Some("regex"),
+        "Git Commit" => Some("gitcommit"),
+        "TSX" => Some("tsx"),
+        _ => None,
+    }
+}
+
 fn register_language(registry: &LanguageRegistry, asset: &'static str) {
     let config = grammars::load_config(asset);
+    register_web_language_with_embedded_queries(registry, config, asset);
+}
+
+fn register_web_language_with_embedded_queries(
+    registry: &LanguageRegistry,
+    config: LanguageConfig,
+    asset: &'static str,
+) {
     registry.register_language(
         config.name.clone(),
         config.grammar.clone(),
@@ -371,13 +463,36 @@ fn register_language(registry: &LanguageRegistry, asset: &'static str) {
     );
 }
 
+fn register_lightweight_language(registry: &LanguageRegistry, config: LanguageConfig) {
+    registry.register_language(
+        config.name.clone(),
+        None,
+        config.matcher.clone(),
+        config.hidden,
+        None,
+        Arc::new(move || {
+            let config = config.clone();
+            async move {
+                Ok(language::LoadedLanguage {
+                    config,
+                    queries: LanguageQueries::default(),
+                    context_provider: None,
+                    toolchain_provider: None,
+                    manifest_name: None,
+                })
+            }
+            .boxed()
+        }),
+    );
+}
+
 // The client matches remote capabilities by language and server name.
 // The remote server owns the language server binary lifecycle.
-struct RemoteLanguageServer(&'static str);
+struct RemoteLanguageServer(LanguageServerName);
 
 impl LspAdapter for RemoteLanguageServer {
     fn name(&self) -> LanguageServerName {
-        LanguageServerName::new_static(self.0)
+        self.0.clone()
     }
 }
 
