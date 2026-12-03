@@ -1,35 +1,35 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Updates the current Scoop Zed installation from a local build and reopens its local project directories.
+Installs a local Zed build in ~/.wheelmaker/zed/dev and reopens its local project directories.
 
 .PARAMETER BuildDirectory
 Directory containing Code.exe and cli.exe (or an extracted bundle containing bin\zed.exe).
 
 .PARAMETER ProjectPath
 Directories to reopen instead of reading the current release channel's Zed session.
-.PARAMETER ScoopRoot
-Override the Scoop installation root, for example for a global installation.
+.PARAMETER InstallOnly
+Install the build without launching the editor.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$BuildDirectory = (Join-Path $PSScriptRoot '../target/release-fast'),
     [string[]]$ProjectPath,
-    [string]$ScoopRoot,
+    [switch]$InstallOnly,
     [ValidateRange(10, 600)][int]$CloseTimeoutSeconds = 120
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-if (-not ('ZedScoopUpdate.NativeMethods' -as [type])) {
+if (-not ('ZedDevInstall.NativeMethods' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-namespace ZedScoopUpdate {
+namespace ZedDevInstall {
     public static class NativeMethods {
         private delegate bool WindowCallback(IntPtr window, IntPtr state);
         private delegate int SqliteCallback(IntPtr state, int count, IntPtr values, IntPtr names);
@@ -127,7 +127,7 @@ FROM workspaces
 WHERE session_id = (SELECT value FROM kv_store WHERE key = 'session_id')
 ORDER BY timestamp DESC, workspace_id
 '@
-    $workspaces = [ZedScoopUpdate.NativeMethods]::Query($database, $query)
+    $workspaces = [ZedDevInstall.NativeMethods]::Query($database, $query)
     if ($workspaces -contains [string][char]1) {
         throw 'The session includes a remote project. Pass -ProjectPath to specify the local directories to reopen.'
     }
@@ -149,6 +149,7 @@ function Get-InstalledProcesses([string[]]$Executables) {
 
 function Start-Zed([string]$Executable, [string[]]$Projects) {
     $launch = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $launch.WorkingDirectory = Split-Path -Parent $Executable
     foreach ($directory in $Projects) { $launch.ArgumentList.Add($directory) }
     $editor = [Diagnostics.Process]::Start($launch)
     try {
@@ -169,12 +170,12 @@ function Close-InstalledZed([string[]]$Executables, [int]$TimeoutSeconds) {
             throw 'Zed is still running. Finish any save prompts and try again.'
         }
         $processIds = [int[]]$processes.Id
-        $windows = [ZedScoopUpdate.NativeMethods]::VisibleWindows($processIds)
+        $windows = [ZedDevInstall.NativeMethods]::VisibleWindows($processIds)
         if (-not $hasClosedWindow -and $windows.Count -eq 0) {
-            throw 'No visible Scoop Zed windows were found. Run this script from the Windows desktop that is running Zed.'
+            throw 'No visible development Zed windows were found. Run this script from the Windows desktop that is running Zed.'
         }
         if ($windows.Count -and -not ($windows | Where-Object { $requested.Contains($_) })) {
-            [ZedScoopUpdate.NativeMethods]::CloseWindow($windows[0], $processIds)
+            [ZedDevInstall.NativeMethods]::CloseWindow($windows[0], $processIds)
             $hasClosedWindow = $true
             $null = $requested.Add($windows[0])
         }
@@ -182,24 +183,9 @@ function Close-InstalledZed([string[]]$Executables, [int]$TimeoutSeconds) {
     }
 }
 
-if (-not $ScoopRoot) {
-    $ScoopRoot = $env:SCOOP
-    if (-not $ScoopRoot) {
-        $scoopCommand = Get-Command scoop.cmd -CommandType Application
-        $ScoopRoot = Split-Path -Parent (Split-Path -Parent $scoopCommand.Source)
-    }
-}
-
-$current = Get-Item -LiteralPath (Join-Path $ScoopRoot 'apps/zed/current')
-$installation = $current.ResolveLinkTarget($true)
-if (-not $installation -or $installation.Parent.FullName -ne $current.Parent.FullName) {
-    throw "Expected a Scoop version junction at $($current.FullName)."
-}
-$installedEditor = Join-Path $installation.FullName 'Code.exe'
-if (-not (Test-Path -LiteralPath $installedEditor -PathType Leaf)) {
-    $installedEditor = Join-Path $installation.FullName 'Zed.exe'
-}
-$installedCli = Join-Path $installation.FullName 'bin/zed.exe'
+$installation = Join-Path $HOME '.wheelmaker/zed/dev'
+$installedEditor = Join-Path $installation 'Code.exe'
+$installedCli = Join-Path $installation 'bin/zed.exe'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $builtEditor = Join-Path $build 'Code.exe'
 if (-not (Test-Path -LiteralPath $builtEditor -PathType Leaf)) {
@@ -210,22 +196,20 @@ if (-not (Test-Path -LiteralPath $builtCli -PathType Leaf)) {
     $builtCli = Join-Path $build 'bin/zed.exe'
 }
 
-$oldChannel = Get-ReleaseChannel $installedEditor
 $newChannel = Get-ReleaseChannel $builtEditor
 if ((Get-ReleaseChannel $builtCli) -ne $newChannel) {
     throw 'The new GUI and CLI belong to different release channels.'
 }
-$machine = Get-PeMachine $installedEditor
-if ((Get-PeMachine $builtEditor) -ne $machine -or (Get-PeMachine $builtCli) -ne $machine) {
-    throw 'The new GUI and CLI must match the installed Zed architecture.'
+$machine = Get-PeMachine $builtEditor
+if ((Get-PeMachine $builtCli) -ne $machine) {
+    throw 'The new GUI and CLI must have the same architecture.'
 }
 
-$editorName = [IO.Path]::GetFileName($installedEditor)
-$files = [ordered]@{$editorName = $builtEditor; 'bin/zed.exe' = $builtCli}
+$files = [ordered]@{'Code.exe' = $builtEditor; 'bin/zed.exe' = $builtCli}
 $architecture = switch ($machine) {
     0x8664 { 'x64' }
     0xaa64 { 'arm64' }
-    default { throw 'The current Scoop installation is neither x64 nor ARM64.' }
+    default { throw 'The build is neither x64 nor ARM64.' }
 }
 foreach ($relativePath in @('conpty.dll', 'amd_ags_x64.dll', "$architecture/OpenConsole.exe")) {
     $source = Join-Path $build $relativePath
@@ -233,14 +217,13 @@ foreach ($relativePath in @('conpty.dll', 'amd_ags_x64.dll', "$architecture/Open
         -not (Test-Path -LiteralPath $source -PathType Leaf)) {
         $source = Join-Path $build 'OpenConsole.exe'
     }
-    if ((Test-Path -LiteralPath $source -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $installation.FullName $relativePath) -PathType Leaf)) {
+    if (Test-Path -LiteralPath $source -PathType Leaf) {
         $files[$relativePath] = $source
     }
 }
 
 $updateId = [Guid]::NewGuid().ToString('N')
-$lock = [Threading.Mutex]::new($false, 'Local\ZedScoopUpdate')
+$lock = [Threading.Mutex]::new($false, 'Local\ZedDevInstall')
 $locked = $false
 try {
     try {
@@ -248,87 +231,109 @@ try {
     } catch [Threading.AbandonedMutexException] {
         $locked = $true
     }
-    if (-not $locked) { throw 'Another Scoop Zed update is running.' }
+    if (-not $locked) { throw 'Another development Zed install is running.' }
+
+    foreach ($directory in @($installation, (Join-Path $installation 'bin'), (Join-Path $installation $architecture))) {
+        if (Test-Path -LiteralPath $directory) {
+            $item = Get-Item -LiteralPath $directory -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a regular directory at $directory."
+            }
+        }
+    }
 
     $pending = foreach ($relativePath in $files.Keys) {
-        $target = Join-Path $installation.FullName $relativePath
+        $target = Join-Path $installation $relativePath
+        $exists = Test-Path -LiteralPath $target -PathType Leaf
         $sourceHash = (Get-FileHash -LiteralPath $files[$relativePath]).Hash
-        if ($sourceHash -ne (Get-FileHash -LiteralPath $target).Hash) {
+        if (-not $exists -or $sourceHash -ne (Get-FileHash -LiteralPath $target).Hash) {
             [pscustomobject]@{
                 Target = $target
                 Source = $files[$relativePath]
-                RelativePath = $relativePath
                 Staged = "$target.$updateId.tmp"
+                Backup = "$target.$updateId.bak"
                 Hash = $sourceHash
+                Exists = $exists
             }
         }
     }
     if (-not $pending) {
-        Write-Host "Scoop Zed already matches this build at $($installation.FullName)."
+        Write-Host "Development Zed already matches this build at $installation."
         return
     }
 
-    if ($PSBoundParameters.ContainsKey('ProjectPath')) {
-        $projects = @($ProjectPath | ForEach-Object {
-            $directory = Get-Item -LiteralPath $_
-            if (-not $directory.PSIsContainer) { throw "Expected a project directory at $_." }
-            $directory.FullName
-        })
+    $oldChannel = if (Test-Path -LiteralPath $installedEditor -PathType Leaf) {
+        Get-ReleaseChannel $installedEditor
     } else {
-        $projects = @(Get-OpenProjectPaths $oldChannel)
+        $newChannel
     }
-    $projects = @($projects | Select-Object -Unique)
-    foreach ($directory in $projects) { Write-Host "Reopen: $directory" }
+    $action = "Install Zed $newChannel from $build"
+    $projects = @()
+    if (-not $InstallOnly) {
+        $action += ' and reopen projects'
+        $projects = if ($PSBoundParameters.ContainsKey('ProjectPath')) {
+            $ProjectPath | ForEach-Object {
+                $directory = Get-Item -LiteralPath $_
+                if (-not $directory.PSIsContainer) { throw "Expected a project directory at $_." }
+                $directory.FullName
+            }
+        } else {
+            Get-OpenProjectPaths $oldChannel
+        }
+        $projects = @($projects | Select-Object -Unique)
+        foreach ($directory in $projects) { Write-Host "Reopen: $directory" }
+    }
 
-    if (-not $PSCmdlet.ShouldProcess($installation.FullName, "Install Zed $newChannel from $build and reopen projects")) {
+    if (-not $PSCmdlet.ShouldProcess($installation, $action)) {
         return
     }
     if ($oldChannel -ne $newChannel) {
         Write-Warning 'The release channel is changing. Save your edits before updating because each channel has its own workspace database.'
     }
 
-    $backup = Join-Path $ScoopRoot "persist/zed-local-update/$(Get-Date -Format 'yyyyMMdd-HHmmss')-$updateId"
-    $executables = @($installedEditor, (Join-Path $current.FullName $editorName))
     $replaced = [Collections.Generic.List[object]]::new()
-    $wasRunning = [bool]@(Get-InstalledProcesses $executables).Count
+    $wasRunning = [bool]@(Get-InstalledProcesses @($installedEditor)).Count
     try {
         foreach ($file in $pending) {
-            $original = Join-Path $backup $file.RelativePath
-            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $original) -Force
-            Copy-Item -LiteralPath $file.Target -Destination $original
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $file.Target) -Force
             Copy-Item -LiteralPath $file.Source -Destination $file.Staged
             if ((Get-FileHash -LiteralPath $file.Staged).Hash -ne $file.Hash) {
                 throw "Build file changed while staging $($file.Source)."
             }
         }
-        Write-Host 'Closing Zed. Respond to any save prompts in the editor.'
-        Close-InstalledZed $executables $CloseTimeoutSeconds
-        $activeInstallation = (Get-Item -LiteralPath $current.FullName).ResolveLinkTarget($true)
-        if (-not $activeInstallation -or $activeInstallation.FullName -ne $installation.FullName) {
-            throw 'Scoop changed the current Zed version during the update. Run the script again.'
+        if ($wasRunning) {
+            Write-Host 'Closing development Zed. Respond to any save prompts in the editor.'
+            Close-InstalledZed @($installedEditor) $CloseTimeoutSeconds
         }
         foreach ($file in $pending) {
-            [IO.File]::Replace($file.Staged, $file.Target, [NullString]::Value)
+            if ($file.Exists) {
+                [IO.File]::Replace($file.Staged, $file.Target, $file.Backup)
+            } else {
+                [IO.File]::Move($file.Staged, $file.Target)
+            }
             $replaced.Add($file)
         }
         & $installedCli --version
         if ($LASTEXITCODE -ne 0) { throw "The updated CLI exited with code $LASTEXITCODE." }
 
-        Start-Zed $installedEditor $projects
-        Write-Host "Scoop Zed updated. Previous files are in $backup."
+        if (-not $InstallOnly) { Start-Zed $installedEditor $projects }
+        Write-Host "Development Zed installed at $installation."
     } catch {
         $restored = $true
         for ($index = $replaced.Count - 1; $index -ge 0; $index--) {
             $file = $replaced[$index]
             try {
-                Copy-Item -LiteralPath (Join-Path $backup $file.RelativePath) -Destination $file.Staged
-                [IO.File]::Replace($file.Staged, $file.Target, [NullString]::Value)
+                if ($file.Exists) {
+                    [IO.File]::Replace($file.Backup, $file.Target, [NullString]::Value)
+                } else {
+                    [IO.File]::Delete($file.Target)
+                }
             } catch {
                 $restored = $false
-                Write-Warning "Could not restore $($file.Target) from $backup. $_"
+                Write-Warning "Could not roll back $($file.Target). $_"
             }
         }
-        if ($restored -and $wasRunning -and $replaced.Count) {
+        if ($restored -and $wasRunning -and -not (Get-InstalledProcesses @($installedEditor))) {
             try {
                 Start-Zed $installedEditor $projects
                 Write-Warning 'Reopened the previous Zed version after rolling back the update.'
@@ -342,6 +347,11 @@ try {
             if (Test-Path -LiteralPath $file.Staged) {
                 Remove-Item -LiteralPath $file.Staged -ErrorAction Continue
             }
+        }
+    }
+    foreach ($file in $replaced) {
+        if (Test-Path -LiteralPath $file.Backup) {
+            Remove-Item -LiteralPath $file.Backup -ErrorAction Continue
         }
     }
 } finally {

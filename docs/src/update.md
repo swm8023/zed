@@ -5,6 +5,10 @@ description: Update a local Zed installation from a new build.
 
 # Update Zed
 
-Install each release from the build you want to use. On Windows, run `script/update-scoop-zed.cmd` from the source checkout to update the current Scoop installation. The script backs up the installed files before replacing them and reopens the project directories.
+On Windows, run `script/install-dev-zed.cmd` from the source checkout to install
+your local build in `~/.wheelmaker/zed/dev`. By default, it reads the build from
+`target/release-fast` and reopens your project directories after installing.
+Pass `-BuildDirectory` to use another build directory or `-InstallOnly` to skip
+launching the editor.
 
 Use {#action zed::About} in the Command Palette to check the running version.
