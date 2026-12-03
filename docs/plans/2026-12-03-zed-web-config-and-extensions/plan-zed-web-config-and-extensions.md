@@ -24,7 +24,7 @@
 
 **Acceptance:** `Code.exe --server web-profile` exports full migrated and Hub-OS/channel-resolved `settings.json` without whitelist filtering or forced `"format_on_save": "off"`, plus lightweight `languages` (`config_toml`, `lsp_adapters`, `semantic_token_rules`) for all built-in and installed desktop extension languages and `available_lsp_adapters`, while skipping broken extensions gracefully.
 
-- [ ] **Step 1: Write failing tests for `resolve_user_settings_for_browser` and expanded `web_profile`**
+- [x] **Step 1: Write failing tests for `resolve_user_settings_for_browser` and expanded `web_profile`**
 
 Add unit tests in `crates/settings/src/settings.rs` verifying that `resolve_user_settings_for_browser` migrates JSONC user settings and merges current OS (`platform_overrides`) and release channel (`release_channel_overrides`) overrides into top-level effective JSON.
 Update and add unit tests in `crates/remote_server/src/web_profile.rs` verifying:
@@ -32,12 +32,12 @@ Update and add unit tests in `crates/remote_server/src/web_profile.rs` verifying
 - built-in languages (`C++`, `Rust`, `Go`, `JSON`, `Markdown`, etc.), built-in LSP adapters (`clangd`, `rust-analyzer`, `gopls`), globally available LSP adapters (`tailwindcss-language-server`, `eslint`, `vtsls`, `typescript-language-server`), and `semantic_token_rules` are exported;
 - installed desktop extensions in `extensions_dir` (via `index.json` or `installed/` directory fallback, including dev extensions) export their `languages/*/config.toml` and `manifest.language_servers` (such as `clice` for `C++`/`C` and `csharp-ls` for `CSharp`), while theme-only or corrupt extensions do not fail the export.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `cargo test -p settings resolve_user_settings_for_browser` and `cargo test -p remote_server web_profile`
 Expected: FAIL (missing function / old whitelist & `format_on_save: "off"` assertions / missing `languages` & `available_lsp_adapters` fields).
 
-- [ ] **Step 3: Implement settings resolution helper, built-in language metadata export, and `web_profile`**
+- [x] **Step 3: Implement settings resolution helper, built-in language metadata export, and `web_profile`**
 
 1. In `crates/settings/src/settings.rs` (under `#[cfg(not(target_family = "wasm"))]`):
    - Add `pub fn resolve_user_settings_for_browser(raw: &str) -> anyhow::Result<String>` that migrates `raw` via `migrator::migrate_settings`, parses `UserSettingsContent`, merges `content` + `for_release_channel()` + `for_os()` into a `SettingsContent`, and serializes to JSON string.
@@ -51,17 +51,17 @@ Expected: FAIL (missing function / old whitelist & `format_on_save: "off"` asser
    - Export `languages: Vec<WebLanguageEntry>` (`config_toml`, `lsp_adapters`, `semantic_token_rules`) combining `languages::builtin_web_languages()` and installed extensions from `paths::extensions_dir()` (`index.json` preferred, `installed/` directory scan fallback; tolerating corrupt entries), and `available_lsp_adapters: Vec<String>` combining built-in available adapters and extension language server names.
    - Keep `keymap` and `fonts/*` asset export unchanged.
 
-- [ ] **Step 4: Run focused tests to verify GREEN**
+- [x] **Step 4: Run focused tests to verify GREEN**
 
 Run: `cargo test -p settings resolve_user_settings_for_browser` and `cargo test -p remote_server web_profile`
 Expected: PASS.
 
-- [ ] **Step 5: Run crate regression checks**
+- [x] **Step 5: Run crate regression checks**
 
 Run: `cargo test -p languages --lib`
 Expected: PASS.
 
-- [ ] **Step 6: Git checkpoint**
+- [x] **Step 6: Git checkpoint**
 
 Invoke `git-workflow` (`checkpoint`) for Task 1 files (`crates/settings/src/settings.rs`, `crates/languages/src/lib.rs`, `crates/remote_server/src/web_profile.rs`).
 

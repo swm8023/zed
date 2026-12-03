@@ -55,6 +55,117 @@ pub static LANGUAGE_GIT_COMMIT: std::sync::LazyLock<Arc<Language>> =
         ))
     });
 
+const TAILWIND_LANGUAGES: &[&str] = &[
+    "Astro",
+    "CSS",
+    "ERB",
+    "HTML+ERB",
+    "HEEx",
+    "HTML",
+    "JavaScript",
+    "TypeScript",
+    "PHP",
+    "Svelte",
+    "TSX",
+    "Vue.js",
+];
+
+const ESLINT_LANGUAGES: &[&str] = &["TSX", "TypeScript", "JavaScript", "Vue.js", "Svelte"];
+
+const BUILTIN_AVAILABLE_LSP_ADAPTERS: &[&str] = &[
+    "tailwindcss-language-server",
+    "tailwindcss-intellisense-css",
+    "eslint",
+    "vtsls",
+    "typescript-language-server",
+];
+
+#[derive(Clone, Debug)]
+pub struct BuiltinWebLanguage {
+    pub name: LanguageName,
+    pub config_toml: String,
+    pub lsp_adapters: Vec<&'static str>,
+    pub semantic_token_rules: Option<SemanticTokenRules>,
+}
+
+pub fn builtin_web_languages() -> Vec<BuiltinWebLanguage> {
+    let entries: &[(&str, &[&str], Option<fn() -> SemanticTokenRules>)] = &[
+        ("bash", &["bash-language-server"], None),
+        ("c", &["clangd"], None),
+        ("cpp", &["clangd"], Some(cpp::semantic_token_rules)),
+        ("css", &["vscode-css-language-server"], None),
+        ("diff", &[], None),
+        ("env", &[], None),
+        ("go", &["gopls"], Some(go::semantic_token_rules)),
+        ("gomod", &["gopls"], None),
+        ("gowork", &["gopls"], None),
+        (
+            "json",
+            &["json-language-server", "package-version-server"],
+            None,
+        ),
+        ("jsonc", &["json-language-server"], None),
+        ("markdown", &[], None),
+        ("markdown-inline", &[], None),
+        (
+            "python",
+            &["basedpyright", "ruff", "ty", "pylsp", "pyright", "pyrefly"],
+            Some(python::semantic_token_rules),
+        ),
+        ("rust", &["rust-analyzer"], Some(rust::semantic_token_rules)),
+        ("tsx", &["typescript-language-server", "vtsls"], None),
+        ("typescript", &["typescript-language-server", "vtsls"], None),
+        ("javascript", &["typescript-language-server", "vtsls"], None),
+        ("jsdoc", &["typescript-language-server", "vtsls"], None),
+        ("regex", &[], None),
+        ("yaml", &["yaml-language-server"], None),
+        ("gitcommit", &[], None),
+        ("zed-keybind-context", &[], None),
+    ];
+
+    entries
+        .iter()
+        .filter_map(|(asset_name, adapters, semantic_token_rules)| {
+            let config_file = grammars::get_file(&format!("{asset_name}/config.toml"))?;
+            let config_toml = String::from_utf8(config_file.data.into_owned()).ok()?;
+            let config = LanguageConfig::from_toml(&config_toml).ok()?;
+            let mut lsp_adapters = adapters.to_vec();
+            if TAILWIND_LANGUAGES.contains(&config.name.as_ref())
+                && !lsp_adapters.contains(&"tailwindcss-language-server")
+            {
+                lsp_adapters.push("tailwindcss-language-server");
+            }
+            if ESLINT_LANGUAGES.contains(&config.name.as_ref())
+                && !lsp_adapters.contains(&"eslint")
+            {
+                lsp_adapters.push("eslint");
+            }
+            Some(BuiltinWebLanguage {
+                name: config.name,
+                config_toml,
+                lsp_adapters,
+                semantic_token_rules: semantic_token_rules.map(|builder| builder()),
+            })
+        })
+        .collect()
+}
+
+pub fn builtin_extra_language_lsp_adapters() -> Vec<(&'static str, &'static str)> {
+    TAILWIND_LANGUAGES
+        .iter()
+        .map(|language| (*language, "tailwindcss-language-server"))
+        .chain(
+            ESLINT_LANGUAGES
+                .iter()
+                .map(|language| (*language, "eslint")),
+        )
+        .collect()
+}
+
+pub fn builtin_available_lsp_adapters() -> &'static [&'static str] {
+    BUILTIN_AVAILABLE_LSP_ADAPTERS
+}
+
 pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime, cx: &mut App) {
     #[cfg(feature = "load-grammars")]
     languages.register_native_grammars(grammars::native_grammars());
@@ -277,28 +388,12 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
     //
     // This can be driven by the `language_servers` setting once we have a way for
     // extensions to provide their own default value for that setting.
-    let tailwind_languages = [
-        "Astro",
-        "CSS",
-        "ERB",
-        "HTML+ERB",
-        "HEEx",
-        "HTML",
-        "JavaScript",
-        "TypeScript",
-        "PHP",
-        "Svelte",
-        "TSX",
-        "Vue.js",
-    ];
-
-    for language in tailwind_languages {
-        languages.register_lsp_adapter(language.into(), tailwind_adapter.clone());
+    for language in TAILWIND_LANGUAGES {
+        languages.register_lsp_adapter((*language).into(), tailwind_adapter.clone());
     }
 
-    let eslint_languages = ["TSX", "TypeScript", "JavaScript", "Vue.js", "Svelte"];
-    for language in eslint_languages {
-        languages.register_lsp_adapter(language.into(), eslint_adapter.clone());
+    for language in ESLINT_LANGUAGES {
+        languages.register_lsp_adapter((*language).into(), eslint_adapter.clone());
     }
 
     let mut subscription = languages.subscribe();

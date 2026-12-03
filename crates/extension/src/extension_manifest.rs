@@ -346,6 +346,62 @@ impl ExtensionManifest {
         }
     }
 
+    pub fn load_sync_with_languages(extension_dir: &Path) -> Result<Self> {
+        let extension_name = extension_dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("invalid extension name")?;
+
+        let extension_manifest_path = extension_dir.join("extension.toml");
+        let mut manifest: Self = if extension_manifest_path.is_file() {
+            let manifest_content =
+                std::fs::read_to_string(&extension_manifest_path).with_context(|| {
+                    format!("loading {extension_name} extension.toml, {extension_manifest_path:?}")
+                })?;
+            toml::from_str(&manifest_content).map_err(|err| {
+                anyhow!("Invalid extension.toml for extension {extension_name}:\n{err}")
+            })?
+        } else {
+            let legacy_path = extension_manifest_path.with_extension("json");
+            if legacy_path.is_file() {
+                let manifest_content = std::fs::read_to_string(&legacy_path).with_context(|| {
+                    format!("loading {extension_name} extension.json, {legacy_path:?}")
+                })?;
+                let manifest_json = serde_json::from_str::<OldExtensionManifest>(&manifest_content)
+                    .with_context(|| {
+                        format!("invalid extension.json for extension {extension_name}")
+                    })?;
+                manifest_from_old_manifest(manifest_json, extension_name)
+            } else {
+                anyhow::bail!("No extension manifest found for extension {extension_name}")
+            }
+        };
+
+        if manifest.schema_version.is_v0() {
+            manifest.languages.clear();
+        }
+        let languages_dir = extension_dir.join("languages");
+        if languages_dir.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(&languages_dir)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for language_dir in entries {
+                if language_dir.join(LanguageConfig::FILE_NAME).is_file() {
+                    let relative_language_dir = language_dir
+                        .strip_prefix(extension_dir)?
+                        .to_rel_path_buf()?;
+                    if !manifest.languages.contains(&relative_language_dir) {
+                        manifest.languages.push(relative_language_dir);
+                    }
+                }
+            }
+        }
+
+        Ok(manifest)
+    }
+
     /// Fills in the parts of the manifest that are derived from the extension's
     /// directory layout (languages, themes, icon themes, snippets, library kind).
     pub async fn populate_defaults(

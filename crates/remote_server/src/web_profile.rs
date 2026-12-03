@@ -1,8 +1,11 @@
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use extension::ExtensionManifest;
+use language::LanguageConfig;
 use serde_json::{Map, Value, json};
+use settings::SemanticTokenRules;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read as _, Write},
     path::{Component, Path, PathBuf},
@@ -11,67 +14,43 @@ use std::{
 const MAX_PROFILE_ASSETS: usize = 24 << 20;
 const MAX_CONFIG_FILE: usize = 1 << 20;
 
-const WEB_SETTINGS_WITH_DEFAULTS: &[&str] = &[
-    "ui_font_size",
-    "buffer_font_family",
-    "buffer_font_size",
-    "base_keymap",
-    "gutter",
-    "inlay_hints",
-    "show_whitespaces",
-    "project_panel",
-    "git_panel",
-    "tabs",
-];
+struct WebLanguageEntry {
+    name: String,
+    config_toml: String,
+    lsp_adapters: Vec<String>,
+    semantic_token_rules: Option<SemanticTokenRules>,
+}
 
-const WEB_SETTINGS: &[&str] = &[
-    "ui_font_family",
-    "ui_font_weight",
-    "ui_font_features",
-    "ui_font_fallbacks",
-    "buffer_font_weight",
-    "buffer_font_features",
-    "buffer_font_fallbacks",
-    "buffer_line_height",
-    "relative_line_numbers",
-    "current_line_highlight",
-    "outline_panel",
-    "tab_bar",
-    "toolbar",
-    "scrollbar",
-    "tab_size",
-    "hard_tabs",
-    "soft_wrap",
-    "cursor_shape",
-];
+impl WebLanguageEntry {
+    fn into_json(self) -> Result<Value> {
+        let mut map = Map::new();
+        map.insert("name".to_owned(), Value::String(self.name));
+        map.insert("config_toml".to_owned(), Value::String(self.config_toml));
+        map.insert("lsp_adapters".to_owned(), json!(self.lsp_adapters));
+        if let Some(rules) = self.semantic_token_rules {
+            map.insert("semantic_token_rules".to_owned(), serde_json::to_value(rules)?);
+        }
+        Ok(Value::Object(map))
+    }
+}
 
 pub(super) fn write(output: impl Write) -> Result<()> {
-    let profile = profile(paths::config_dir())?;
+    let profile = profile(paths::config_dir(), paths::extensions_dir())?;
     Ok(serde_json::to_writer(output, &profile)?)
 }
 
-fn profile(config_dir: &Path) -> Result<Value> {
+fn profile(config_dir: &Path, extensions_dir: &Path) -> Result<Value> {
     let config = ProfileDirectory::open(config_dir);
-    let mut preferences: Map<String, Value> = config
+    let raw_settings = config
         .as_ref()
-        .and_then(|directory| directory.read_text(Path::new("settings.json"), MAX_CONFIG_FILE))
-        .and_then(|raw| settings::parse_json_with_comments(&raw).ok())
-        .unwrap_or_default();
-    preferences.retain(|key, _| {
-        WEB_SETTINGS.contains(&key.as_str()) || WEB_SETTINGS_WITH_DEFAULTS.contains(&key.as_str())
-    });
-    let defaults: Map<String, Value> =
-        settings::parse_json_with_comments(&settings::default_settings())?;
-    for (key, mut value) in defaults {
-        if WEB_SETTINGS_WITH_DEFAULTS.contains(&key.as_str()) {
-            if let Some(user_value) = preferences.remove(&key) {
-                util::merge_non_null_json_value_into(user_value, &mut value);
-            }
-            preferences.insert(key, value);
+        .and_then(|directory| directory.read_text(Path::new("settings.json"), MAX_CONFIG_FILE));
+    let settings = raw_settings.map(|raw| match settings::resolve_user_settings_for_browser(&raw) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            log::warn!("Could not resolve user settings for browser profile: {error:#}");
+            raw
         }
-    }
-    // Formatters can run project tools on the Hub. Browser saves are explicit.
-    preferences.insert("format_on_save".into(), json!("off"));
+    });
 
     let keymap = config
         .as_ref()
@@ -79,27 +58,154 @@ fn profile(config_dir: &Path) -> Result<Value> {
     let mut assets = Assets::default();
 
     if let Some(config) = config {
-        if preferences.contains_key("ui_font_family")
-            || preferences.contains_key("buffer_font_family")
-        {
-            for path in config.entries(Path::new("fonts")) {
-                if matches!(
-                    path.extension().and_then(|ext| ext.to_str()),
-                    Some("ttf" | "otf" | "ttc")
-                ) && let Some(data) = config.read(&path, assets.remaining())
-                    && let Some(name) = path.file_name().and_then(|name| name.to_str())
-                {
-                    assets.insert(format!("fonts/{name}"), data);
+        for path in config.entries(Path::new("fonts")) {
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ttf" | "otf" | "ttc")
+            ) && let Some(data) = config.read(&path, assets.remaining())
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            {
+                assets.insert(format!("fonts/{name}"), data);
+            }
+        }
+    }
+
+    let (languages, available_lsp_adapters) = collect_web_languages(extensions_dir);
+    let languages: Vec<Value> = languages
+        .into_iter()
+        .map(WebLanguageEntry::into_json)
+        .collect::<Result<_>>()?;
+
+    Ok(json!({
+        "settings": settings,
+        "keymap": keymap,
+        "assets": assets.entries,
+        "languages": languages,
+        "available_lsp_adapters": available_lsp_adapters,
+    }))
+}
+
+fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<String>) {
+    let mut languages: BTreeMap<String, WebLanguageEntry> = BTreeMap::new();
+    let mut available_adapters: BTreeSet<String> = languages::builtin_available_lsp_adapters()
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+
+    for builtin in languages::builtin_web_languages() {
+        let name = builtin.name.to_string();
+        let lsp_adapters: Vec<String> = builtin
+            .lsp_adapters
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        available_adapters.extend(lsp_adapters.iter().cloned());
+        languages.insert(
+            name.clone(),
+            WebLanguageEntry {
+                name,
+                config_toml: builtin.config_toml,
+                lsp_adapters,
+                semantic_token_rules: builtin.semantic_token_rules,
+            },
+        );
+    }
+
+    let mut pending_language_adapters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (language_name, adapter_name) in languages::builtin_extra_language_lsp_adapters() {
+        pending_language_adapters
+            .entry(language_name.to_owned())
+            .or_default()
+            .push(adapter_name.to_owned());
+    }
+
+    for extension_dir in installed_extension_dirs(extensions_dir) {
+        let manifest = match ExtensionManifest::load_sync_with_languages(&extension_dir) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                log::warn!(
+                    "Skipping extension at {} in web-profile: {error:#}",
+                    extension_dir.display()
+                );
+                continue;
+            }
+        };
+
+        for language_rel_path in &manifest.languages {
+            let language_dir = extension_dir.join(language_rel_path.as_std_path());
+            let config_path = language_dir.join(LanguageConfig::FILE_NAME);
+            let Ok(config_toml) = fs::read_to_string(&config_path) else {
+                continue;
+            };
+            let Ok(parsed_config) = LanguageConfig::from_toml(&config_toml) else {
+                log::warn!(
+                    "Skipping invalid language config {} in web-profile",
+                    config_path.display()
+                );
+                continue;
+            };
+            let semantic_token_rules = fs::read_to_string(language_dir.join("semantic_token_rules.json"))
+                .ok()
+                .and_then(|raw| settings::parse_json_with_comments::<SemanticTokenRules>(&raw).ok());
+            let language_name = parsed_config.name.to_string();
+            languages
+                .entry(language_name.clone())
+                .and_modify(|entry| {
+                    entry.config_toml = config_toml.clone();
+                    if semantic_token_rules.is_some() {
+                        entry.semantic_token_rules = semantic_token_rules.clone();
+                    }
+                })
+                .or_insert_with(|| WebLanguageEntry {
+                    name: language_name,
+                    config_toml,
+                    lsp_adapters: Vec::new(),
+                    semantic_token_rules,
+                });
+        }
+
+        for (server_name, server_entry) in &manifest.language_servers {
+            let server = server_name.0.to_string();
+            available_adapters.insert(server.clone());
+            for language_name in server_entry.languages() {
+                pending_language_adapters
+                    .entry(language_name.to_string())
+                    .or_default()
+                    .push(server.clone());
+            }
+        }
+    }
+
+    for (language_name, adapters) in pending_language_adapters {
+        if let Some(entry) = languages.get_mut(&language_name) {
+            for adapter in adapters {
+                if !entry.lsp_adapters.contains(&adapter) {
+                    entry.lsp_adapters.push(adapter);
                 }
             }
         }
     }
 
-    Ok(json!({
-        "settings": serde_json::to_string(&preferences)?,
-        "keymap": keymap,
-        "assets": assets.entries,
-    }))
+    (
+        languages.into_values().collect(),
+        available_adapters.into_iter().collect(),
+    )
+}
+
+fn installed_extension_dirs(extensions_dir: &Path) -> Vec<PathBuf> {
+    let installed_root = extensions_dir.join("installed");
+    let mut dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(&installed_root) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 #[derive(Default)]
@@ -181,107 +287,167 @@ mod tests {
     use anyhow::Context as _;
 
     #[test]
-    fn omits_custom_appearance_from_profile() -> Result<()> {
+    fn exports_full_user_settings_without_whitelist_or_format_override() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let config = temporary.path().join("config");
-        let installed = temporary.path().join("installed");
-        let extension = installed.join("vscode");
+        let extensions = temporary.path().join("extensions");
         fs::create_dir(&config)?;
-        fs::create_dir_all(extension.join("themes"))?;
-        fs::create_dir(extension.join("icon_themes"))?;
-        fs::create_dir(extension.join("icons"))?;
+        fs::create_dir(&extensions)?;
         fs::write(
             config.join("settings.json"),
             r#"{
                 // Match the desktop settings parser for JSONC files.
-                "theme": "VSCode Dark Modern",
-                "icon_theme": "VSCode Icons for Zed (Dark)",
-                "unrelated": "private",
+                "buffer_font_size": 18,
+                "format_on_save": "on",
+                "languages": {
+                    "C++": {
+                        "language_servers": ["clice", "!clangd"]
+                    }
+                },
+                "terminal": {"env": {"LOCAL_SETTING": "desktop"}}
             }"#,
         )?;
         fs::write(config.join("keymap.json"), "[]")?;
-        fs::write(
-            extension.join("themes/vscode.json"),
-            r#"{"themes":[{"name":"VSCode Dark Modern"},{"name":"Other"}]}"#,
-        )?;
-        fs::write(
-            extension.join("icon_themes/vscode.json"),
-            r#"{"themes":[
-                {"name":"VSCode Icons for Zed (Dark)","file_icons":{
-                    "file":{"path":"./icons/file.svg"},
-                    "outside":{"path":"icons/../private.svg"}
-                }},
-                {"name":"Other","file_icons":{"other":{"path":"icons/other.svg"}}}
-            ]}"#,
-        )?;
-        fs::write(extension.join("icons/file.svg"), "<svg/>")?;
-        fs::write(extension.join("icons/other.svg"), "<svg/>")?;
-        fs::write(extension.join("private.svg"), "<svg/>")?;
 
-        let profile = profile(&config)?;
+        let exported = profile(&config, &extensions)?;
         let preferences: Value =
-            serde_json::from_str(profile["settings"].as_str().context("missing settings")?)?;
-        assert_eq!(profile["keymap"], json!("[]"));
-        assert!(preferences.get("theme").is_none());
-        assert!(preferences.get("icon_theme").is_none());
-        assert_eq!(preferences["format_on_save"], "off");
-        assert!(preferences.get("unrelated").is_none());
-        let assets = profile["assets"].as_object().context("missing assets")?;
-        assert!(assets.is_empty());
+            serde_json::from_str(exported["settings"].as_str().context("missing settings")?)?;
+        assert_eq!(exported["keymap"], json!("[]"));
+        assert_eq!(preferences["buffer_font_size"].as_f64(), Some(18.0));
+        assert_eq!(preferences["format_on_save"], "on");
+        assert_eq!(
+            preferences["languages"]["C++"]["language_servers"],
+            json!(["clice", "!clangd"])
+        );
+        assert_eq!(preferences["terminal"]["env"]["LOCAL_SETTING"], "desktop");
         Ok(())
     }
 
     #[test]
-    fn exports_shared_defaults_with_partial_user_overrides() -> Result<()> {
+    fn exports_builtin_and_installed_extension_languages_and_lsp_adapters() -> Result<()> {
         let temporary = tempfile::tempdir()?;
-        let config_dir = temporary.path().join("config");
+        let config = temporary.path().join("config");
+        let extensions = temporary.path().join("extensions");
+        let installed = extensions.join("installed");
+        fs::create_dir_all(installed.join("clice"))?;
+        fs::create_dir_all(installed.join("csharp/languages/csharp"))?;
+        fs::create_dir_all(installed.join("broken"))?;
+        fs::create_dir_all(installed.join("theme-only/themes"))?;
 
-        let preferences = profile(&config_dir)?;
-        let preferences: Value = serde_json::from_str(
-            preferences["settings"]
-                .as_str()
-                .context("missing settings")?,
-        )?;
-        assert_eq!(preferences["ui_font_size"], 16);
-        assert_eq!(preferences["buffer_font_family"], "Cascadia Code");
-        assert_eq!(preferences["buffer_font_size"], 14);
-        assert_eq!(preferences["base_keymap"], "VSCode");
-        assert_eq!(preferences["show_whitespaces"], "all");
-        assert_eq!(preferences["gutter"]["breakpoints"], true);
-        assert_eq!(preferences["gutter"]["runnables"], true);
-        assert_eq!(preferences["inlay_hints"]["enabled"], false);
-        assert_eq!(preferences["project_panel"]["dock"], "left");
-        assert_eq!(preferences["project_panel"]["hide_hidden"], true);
-        assert_eq!(preferences["git_panel"]["group_by"], "none");
-        assert_eq!(preferences["git_panel"]["tree_view"], true);
-        assert_eq!(preferences["tabs"]["file_icons"], true);
-        assert_eq!(preferences["tabs"]["git_status"], true);
-        assert_eq!(preferences["tabs"]["show_close_button"], "always");
-        assert!(preferences.get("theme").is_none());
-
-        fs::create_dir(&config_dir)?;
         fs::write(
-            config_dir.join("settings.json"),
-            r#"{
-                "buffer_font_size": 18,
-                "project_panel": {"dock": "right"},
-                "tabs": {"file_icons": false, "git_status": null},
-                "terminal": {"env": {"LOCAL_SETTING": "desktop"}},
-            }"#,
+            installed.join("clice/extension.toml"),
+            r#"
+id = "clice"
+name = "clice"
+version = "0.1.2"
+schema_version = 1
+
+[language_servers.clice]
+languages = ["C++", "C"]
+"#,
         )?;
-        let preferences = profile(&config_dir)?;
-        let preferences: Value = serde_json::from_str(
-            preferences["settings"]
+        fs::write(
+            installed.join("csharp/extension.toml"),
+            r#"
+id = "csharp"
+name = "C#"
+version = "1.3.0"
+schema_version = 1
+
+[language_servers.csharp-ls]
+language = "CSharp"
+"#,
+        )?;
+        fs::write(
+            installed.join("csharp/languages/csharp/config.toml"),
+            r#"
+name = "CSharp"
+grammar = "c_sharp"
+path_suffixes = ["cs"]
+line_comments = ["// "]
+"#,
+        )?;
+        fs::write(installed.join("broken/extension.toml"), "not valid toml {{{")?;
+        fs::write(
+            installed.join("theme-only/extension.toml"),
+            r#"
+id = "theme-only"
+name = "Theme Only"
+version = "0.1.0"
+schema_version = 1
+"#,
+        )?;
+
+        let exported = profile(&config, &extensions)?;
+        let languages = exported["languages"]
+            .as_array()
+            .context("missing languages array")?;
+        let cpp = languages
+            .iter()
+            .find(|entry| entry["name"] == "C++")
+            .context("missing built-in C++ language")?;
+        let cpp_adapters: Vec<&str> = cpp["lsp_adapters"]
+            .as_array()
+            .context("missing C++ lsp_adapters")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(cpp_adapters.contains(&"clangd"));
+        assert!(cpp_adapters.contains(&"clice"));
+        assert!(
+            cpp["semantic_token_rules"]
+                .as_array()
+                .is_some_and(|rules| !rules.is_empty())
+        );
+
+        let csharp = languages
+            .iter()
+            .find(|entry| entry["name"] == "CSharp")
+            .context("missing extension CSharp language")?;
+        assert!(
+            csharp["config_toml"]
                 .as_str()
-                .context("missing settings")?,
+                .context("missing CSharp config_toml")?
+                .contains("path_suffixes = [\"cs\"]")
+        );
+        let csharp_adapters: Vec<&str> = csharp["lsp_adapters"]
+            .as_array()
+            .context("missing CSharp lsp_adapters")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(csharp_adapters.contains(&"csharp-ls"));
+
+        let available: Vec<&str> = exported["available_lsp_adapters"]
+            .as_array()
+            .context("missing available_lsp_adapters")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(available.contains(&"tailwindcss-language-server"));
+        assert!(available.contains(&"clice"));
+        assert!(available.contains(&"csharp-ls"));
+        Ok(())
+    }
+
+    #[test]
+    fn exports_fonts_when_present_in_config_dir() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let config = temporary.path().join("config");
+        let extensions = temporary.path().join("extensions");
+        fs::create_dir_all(config.join("fonts"))?;
+        fs::write(
+            config.join("settings.json"),
+            r#"{"buffer_font_family": "Custom Font"}"#,
         )?;
-        assert_eq!(preferences["buffer_font_size"], 18);
-        assert_eq!(preferences["project_panel"]["dock"], "right");
-        assert_eq!(preferences["project_panel"]["hide_hidden"], true);
-        assert_eq!(preferences["tabs"]["file_icons"], false);
-        assert_eq!(preferences["tabs"]["git_status"], true);
-        assert_eq!(preferences["tabs"]["show_close_button"], "always");
-        assert!(preferences.get("terminal").is_none());
+        fs::write(config.join("fonts/custom.ttf"), b"font-bytes")?;
+
+        let exported = profile(&config, &extensions)?;
+        let assets = exported["assets"].as_object().context("missing assets")?;
+        assert_eq!(
+            assets.get("fonts/custom.ttf"),
+            Some(&json!(STANDARD.encode(b"font-bytes")))
+        );
         Ok(())
     }
 }

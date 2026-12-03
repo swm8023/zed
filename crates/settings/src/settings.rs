@@ -195,3 +195,66 @@ pub fn initial_debug_tasks_content() -> Cow<'static, str> {
 pub fn initial_local_debug_tasks_content() -> Cow<'static, str> {
     asset_str::<SettingsAssets>("settings/initial_local_debug_tasks.json")
 }
+
+/// Migrates raw user `settings.json` text and flattens Hub-side release-channel and OS overrides
+/// so the browser WASM runtime receives the same effective user settings as desktop Zed on this Hub.
+#[cfg(not(target_family = "wasm"))]
+pub fn resolve_user_settings_for_browser(raw: &str) -> anyhow::Result<String> {
+    if raw.trim().is_empty() {
+        return Ok("{}".to_owned());
+    }
+    let migrated = match migrator::migrate_settings(raw) {
+        Ok(Some(content)) => Cow::Owned(content),
+        Ok(None) | Err(_) => Cow::Borrowed(raw),
+    };
+    let (parsed, parse_status) = UserSettingsContent::parse_json(&migrated);
+    let Some(user_settings) = parsed else {
+        anyhow::bail!("Failed to parse user settings: {parse_status:?}");
+    };
+    let mut resolved = (*user_settings.content).clone();
+    resolved.merge_from_option(user_settings.for_release_channel());
+    resolved.merge_from_option(user_settings.for_os());
+    let output = UserSettingsContent {
+        content: Box::new(resolved),
+        release_channel_overrides: Default::default(),
+        platform_overrides: Default::default(),
+        profiles: user_settings.profiles,
+    };
+    Ok(serde_json::to_string(&output)?)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod browser_settings_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_user_settings_for_browser_applies_migration_and_os_overrides() {
+        let os_key = env::consts::OS;
+        let raw = format!(
+            r#"{{
+                // JSONC comment
+                "buffer_font_size": 15,
+                "format_on_save": "on",
+                "languages": {{
+                    "C++": {{
+                        "language_servers": ["clice", "!clangd"]
+                    }}
+                }},
+                "{os_key}": {{
+                    "buffer_font_size": 17,
+                    "tab_size": 2
+                }}
+            }}"#
+        );
+
+        let resolved = resolve_user_settings_for_browser(&raw).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resolved).unwrap();
+        assert_eq!(parsed["buffer_font_size"].as_f64(), Some(17.0));
+        assert_eq!(parsed["tab_size"], 2);
+        assert_eq!(parsed["format_on_save"], "on");
+        assert_eq!(
+            parsed["languages"]["C++"]["language_servers"],
+            serde_json::json!(["clice", "!clangd"])
+        );
+    }
+}
