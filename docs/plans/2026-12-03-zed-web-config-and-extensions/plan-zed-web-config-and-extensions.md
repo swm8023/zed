@@ -226,7 +226,7 @@ Invoke `git-workflow` (`checkpoint`) for Task 4 files.
 - Real `Code.exe --server web --workspace-root D:/UE/kgcode-release-c7` (or headless integration verification against `D:/UE/kgcode-release-c7`) confirms `clice` starts and `clangd.exe` does NOT start;
 - `git-workflow` (`finalize`) commits, pushes, merges to `stable`, pushes `origin/stable`, and cleans up the worktree/branch per `docs/user/git-preferences.md`.
 
-- [ ] **Step 1: Run full targeted Rust test suite and clippy checks**
+- [x] **Step 1: Run full targeted Rust test suite and clippy checks**
 
 Run:
 - `cargo test -p settings --lib`
@@ -234,14 +234,14 @@ Run:
 - `cargo test -p remote_server`
 - `cargo test -p project project_settings`
 
-- [ ] **Step 2: Build Windows `Code.exe` (or `remote_server`) & verify live `web-profile` output and size on this machine**
+- [x] **Step 2: Build Windows `Code.exe` (or `remote_server`) & verify live `web-profile` output and size on this machine**
 
 Run built binary with `--server web-profile`, inspect exported JSON keys, `languages` count, `clice` / `C++` / `CSharp` entries, absence of forced `format_on_save: "off"`, and measure uncompressed + brotli compressed size.
 
-- [ ] **Step 3: Verify `kgcode-release-c7` LSP startup behavior (no `clangd`, starts `clice`) and WASM build**
+- [x] **Step 3: Verify `kgcode-release-c7` LSP startup behavior (no `clangd`, starts `clice`) and WASM build**
 
 Verify `zed_web_workspace` WASM build and verify `kgcode-release-c7` against `HeadlessProject` / `Code.exe --server`.
 
-- [ ] **Step 4: Finalize Git workflow**
+- [x] **Step 4: Finalize Git workflow**
 
 Invoke `git-workflow` (`finalize`) with verified `complete` status, confirm remote SHAs and cleanup per `docs/user/git-preferences.md`.
