@@ -5,7 +5,6 @@ use language_core::{LanguageConfig, LanguageQueries, QueryFile, QueryFileContent
 
 // Dev builds read the checkout's query files at runtime instead of embedding
 // them; see the `assets` crate for the rationale.
-#[cfg(not(target_family = "wasm"))]
 util::fs_embed! {
     struct GrammarDir,
     crate_relative = "src/",
@@ -13,12 +12,55 @@ util::fs_embed! {
     exclude = ["*.rs"],
 }
 
-#[cfg(target_family = "wasm")]
-util::fs_embed! {
-    struct GrammarDir,
-    crate_relative = "src/",
-    root_relative = "crates/grammars/src",
-    include = ["gitcommit/*", "go/*", "regex/*", "rust/*", "tsx/*"],
+/// Built-in grammar names supported by Zed's bundled language definitions.
+pub const BUILTIN_GRAMMAR_NAMES: &[&str] = &[
+    "bash",
+    "c",
+    "cpp",
+    "css",
+    "diff",
+    "go",
+    "gomod",
+    "gowork",
+    "jsdoc",
+    "json",
+    "jsonc",
+    "markdown",
+    "markdown-inline",
+    "python",
+    "regex",
+    "rust",
+    "tsx",
+    "typescript",
+    "yaml",
+    "gitcommit",
+];
+
+/// Returns the built-in WebAssembly side-module filename for a grammar name,
+/// if it is provided by Zed's built-in grammar bundle.
+pub fn builtin_grammar_wasm_file(grammar_name: &str) -> Option<&'static str> {
+    match grammar_name {
+        "bash" => Some("bash.wasm"),
+        "c" => Some("c.wasm"),
+        "cpp" => Some("cpp.wasm"),
+        "css" => Some("css.wasm"),
+        "diff" => Some("diff.wasm"),
+        "go" => Some("go.wasm"),
+        "gomod" => Some("gomod.wasm"),
+        "gowork" => Some("gowork.wasm"),
+        "jsdoc" => Some("jsdoc.wasm"),
+        "json" | "jsonc" => Some("json.wasm"),
+        "markdown" => Some("markdown.wasm"),
+        "markdown-inline" => Some("markdown-inline.wasm"),
+        "python" => Some("python.wasm"),
+        "regex" => Some("regex.wasm"),
+        "rust" => Some("rust.wasm"),
+        "tsx" => Some("tsx.wasm"),
+        "typescript" => Some("typescript.wasm"),
+        "yaml" => Some("yaml.wasm"),
+        "gitcommit" => Some("gitcommit.wasm"),
+        _ => None,
+    }
 }
 
 /// Register all built-in native tree-sitter grammars with the provided registration function.

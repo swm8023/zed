@@ -83,6 +83,7 @@ const BUILTIN_AVAILABLE_LSP_ADAPTERS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct BuiltinWebLanguage {
     pub name: LanguageName,
+    pub asset_name: &'static str,
     pub config_toml: String,
     pub lsp_adapters: Vec<&'static str>,
     pub semantic_token_rules: Option<SemanticTokenRules>,
@@ -142,6 +143,7 @@ pub fn builtin_web_languages() -> Vec<BuiltinWebLanguage> {
             }
             Some(BuiltinWebLanguage {
                 name: config.name,
+                asset_name,
                 config_toml,
                 lsp_adapters,
                 semantic_token_rules: semantic_token_rules.map(|builder| builder()),

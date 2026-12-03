@@ -751,6 +751,8 @@ pub(crate) fn web_request_allowed(payload: &proto::envelope::Payload) -> bool {
             | Payload::LspQuery(_)
             | Payload::GetReferences(_)
             | Payload::GetDocumentHighlights(_)
+            | Payload::GetExtensionGrammar(_)
+            | Payload::GetExtensionLanguageQueries(_)
     ) || web_git_request_allowed(payload)
 }
 

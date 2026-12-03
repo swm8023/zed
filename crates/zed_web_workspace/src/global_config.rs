@@ -11,6 +11,8 @@ const ASSET_PREFIX: &str = "web-global/";
 
 #[derive(Deserialize)]
 pub struct WebLanguageEntry {
+    #[serde(default)]
+    pub builtin_asset: Option<String>,
     pub config_toml: String,
     #[serde(default)]
     pub lsp_adapters: Vec<String>,
@@ -27,6 +29,8 @@ struct ConfigContents {
     languages: Vec<WebLanguageEntry>,
     #[serde(default)]
     available_lsp_adapters: Vec<String>,
+    #[serde(default)]
+    extension_grammars: BTreeMap<String, String>,
 }
 
 pub struct GlobalConfig {
@@ -35,6 +39,7 @@ pub struct GlobalConfig {
     pub assets: GlobalAssets,
     pub languages: Vec<WebLanguageEntry>,
     pub available_lsp_adapters: Vec<String>,
+    pub extension_grammars: BTreeMap<String, String>,
 }
 
 impl GlobalConfig {
@@ -57,6 +62,7 @@ impl GlobalConfig {
             assets: GlobalAssets(Arc::new(assets)),
             languages: contents.languages,
             available_lsp_adapters: contents.available_lsp_adapters,
+            extension_grammars: contents.extension_grammars,
         })
     }
 

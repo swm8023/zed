@@ -162,7 +162,8 @@ try {
             loadWorkspaceState(),
         ]);
         await editor.start_workspace(workspace, architecture, profile, managed ? sessionPath : undefined,
-            savedState?.workspace, savedState?.drafts?.length ? JSON.stringify(savedState.drafts) : undefined);
+            savedState?.workspace, savedState?.drafts?.length ? JSON.stringify(savedState.drafts) : undefined,
+            assetBase.href);
         if (stateCompatible && savedState?.drafts?.some(draft => draft.tab !== storageKey.tab)) {
             try {
                 const storage = await workspaceStorage;

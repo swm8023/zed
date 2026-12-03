@@ -30,11 +30,15 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use text::Rope;
 use theme::Theme;
+use web_time::Instant;
 
 use util::{maybe, post_inc};
+
+const GRAMMAR_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 pub struct LanguageRegistry {
     state: RwLock<LanguageRegistryState>,
@@ -108,10 +112,12 @@ struct LanguageRegistryState {
     available_lsp_adapters:
         HashMap<LanguageServerName, Arc<dyn Fn() -> Arc<CachedLspAdapter> + 'static + Send + Sync>>,
     loading_languages: HashMap<LanguageId, Vec<oneshot::Sender<Result<Arc<Language>>>>>,
+    grammar_retry_after: HashMap<LanguageId, Instant>,
     subscription: (watch::Sender<()>, watch::Receiver<()>),
     theme: Option<Arc<Theme>>,
     version: usize,
     reload_count: usize,
+    allow_grammar_load_fallback: bool,
 
     #[cfg(any(test, feature = "test-support"))]
     fake_server_entries: HashMap<LanguageServerName, FakeLanguageServerEntry>,
@@ -127,12 +133,14 @@ pub struct FakeLanguageServerEntry {
 
 enum AvailableGrammar {
     Native(ParseableLanguage),
-    Loaded(#[allow(unused)] PathBuf, ParseableLanguage),
+    Loaded(#[allow(unused)] Option<PathBuf>, ParseableLanguage),
     Loading(
-        #[allow(unused)] PathBuf,
+        #[allow(unused)] Option<PathBuf>,
         Vec<oneshot::Sender<Result<ParseableLanguage, Arc<anyhow::Error>>>>,
     ),
     Unloaded(PathBuf),
+    AsyncUnloaded(GrammarLoader),
+    AsyncLoading(Vec<oneshot::Sender<Result<ParseableLanguage, Arc<anyhow::Error>>>>),
     LoadFailed(Arc<anyhow::Error>),
 }
 
@@ -169,6 +177,9 @@ pub struct LoadedLanguage {
 pub type LanguageLoader =
     Arc<dyn Fn() -> BoxFuture<'static, Result<LoadedLanguage>> + Send + Sync + 'static>;
 
+pub type GrammarLoader =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<ParseableLanguage>> + Send + Sync + 'static>;
+
 impl LanguageRegistry {
     pub fn new(executor: BackgroundExecutor) -> Self {
         let this = Self {
@@ -179,6 +190,7 @@ impl LanguageRegistry {
                 grammars: Default::default(),
                 language_settings: Default::default(),
                 loading_languages: Default::default(),
+                grammar_retry_after: Default::default(),
                 lsp_adapters: Default::default(),
                 all_lsp_adapters: Default::default(),
                 available_lsp_adapters: HashMap::default(),
@@ -186,6 +198,7 @@ impl LanguageRegistry {
                 theme: Default::default(),
                 version: 0,
                 reload_count: 0,
+                allow_grammar_load_fallback: cfg!(target_family = "wasm"),
 
                 #[cfg(any(test, feature = "test-support"))]
                 fake_server_entries: Default::default(),
@@ -208,6 +221,10 @@ impl LanguageRegistry {
     /// Clears out all of the loaded languages and reload them from scratch.
     pub fn reload(&self) {
         self.state.write().reload();
+    }
+
+    pub fn set_allow_grammar_load_fallback(&self, allow: bool) {
+        self.state.write().allow_grammar_load_fallback = allow;
     }
 
     /// Reorders the list of language servers for the given language.
@@ -566,6 +583,16 @@ impl LanguageRegistry {
         );
     }
 
+    pub fn register_async_grammar(&self, name: impl Into<Arc<str>>, loader: GrammarLoader) {
+        let mut state = self.state.write();
+        state
+            .grammars
+            .insert(name.into(), AvailableGrammar::AsyncUnloaded(loader));
+        state.version += 1;
+        state.reload_count += 1;
+        *state.subscription.0.borrow_mut() = ();
+    }
+
     /// Adds paths to WASM grammar files, which can be loaded if needed.
     pub fn register_wasm_grammars(&self, grammars: Vec<(Arc<str>, PathBuf)>) {
         if grammars.is_empty() {
@@ -797,12 +824,14 @@ impl LanguageRegistry {
 
         let mut state = self.state.write();
 
-        // If the language is already loaded, resolve with it immediately.
-        for loaded_language in state.languages.iter() {
-            if loaded_language.id == language_id {
-                tx.send(Ok(loaded_language.clone())).unwrap();
-                return rx;
-            }
+        if let Some(loaded_language) = state.languages.iter().find(|lang| lang.id == language_id)
+            && state
+                .grammar_retry_after
+                .get(&language_id)
+                .is_none_or(|retry_after| self.executor.now() < *retry_after)
+        {
+            tx.send(Ok(loaded_language.clone())).ok();
+            return rx;
         }
 
         let Some(available_language) = state.available_languages.get_language(language_id) else {
@@ -826,16 +855,36 @@ impl LanguageRegistry {
 
                 self.executor
                     .spawn(async move {
+                        let allow_grammar_load_fallback =
+                            this.state.read().allow_grammar_load_fallback;
                         let language = async {
                             let loaded_language = (language_load)().await?;
-                            if let Some(grammar) = loaded_language.config.grammar.clone() {
-                                let grammar = Some(this.get_or_load_grammar(grammar).await?);
-
-                                Language::new_with_id(language_id, loaded_language.config, grammar)
+                            if let Some(grammar_name) = loaded_language.config.grammar.clone() {
+                                match this.get_or_load_grammar(grammar_name.clone()).await {
+                                    Ok(grammar) => Language::new_with_id(
+                                        language_id,
+                                        loaded_language.config,
+                                        Some(grammar),
+                                    )
                                     .with_context_provider(loaded_language.context_provider)
                                     .with_toolchain_lister(loaded_language.toolchain_provider)
                                     .with_manifest(loaded_language.manifest_name)
-                                    .with_queries(loaded_language.queries)
+                                    .with_queries(loaded_language.queries),
+                                    Err(error) if allow_grammar_load_fallback => {
+                                        log::warn!(
+                                            "failed to load grammar {grammar_name} for language {language_name}; continuing without Tree-sitter: {error:#}"
+                                        );
+                                        Ok(Language::new_with_id(
+                                            language_id,
+                                            loaded_language.config,
+                                            None,
+                                        )
+                                        .with_context_provider(loaded_language.context_provider)
+                                        .with_manifest(loaded_language.manifest_name)
+                                        .with_toolchain_lister(loaded_language.toolchain_provider))
+                                    }
+                                    Err(error) => Err(error),
+                                }
                             } else {
                                 Ok(
                                     Language::new_with_id(
@@ -863,6 +912,20 @@ impl LanguageRegistry {
                                 .is_some();
                             if is_current {
                                 if let Ok(language) = &language {
+                                    let was_degraded =
+                                        state.grammar_retry_after.remove(&language_id).is_some();
+                                    if allow_grammar_load_fallback
+                                        && language.config.grammar.is_some()
+                                        && language.grammar().is_none()
+                                    {
+                                        state.grammar_retry_after.insert(
+                                            language_id,
+                                            this.executor.now() + GRAMMAR_RETRY_DELAY,
+                                        );
+                                    }
+                                    if was_degraded {
+                                        state.languages.retain(|lang| lang.id != language_id);
+                                    }
                                     state.add(language.clone());
                                 }
                                 state.mark_language_loaded(language_id);
@@ -963,8 +1026,31 @@ impl LanguageRegistry {
                 AvailableGrammar::Native(grammar) | AvailableGrammar::Loaded(_, grammar) => {
                     tx.send(Ok(grammar.clone())).ok();
                 }
-                AvailableGrammar::Loading(_, txs) => {
+                AvailableGrammar::Loading(_, txs) | AvailableGrammar::AsyncLoading(txs) => {
                     txs.push(tx);
+                }
+                AvailableGrammar::AsyncUnloaded(loader) => {
+                    log::trace!("start loading async grammar {name:?}");
+                    let this = self.clone();
+                    let loader = loader.clone();
+                    *grammar = AvailableGrammar::AsyncLoading(vec![tx]);
+                    self.executor
+                        .spawn(async move {
+                            let grammar_result = (loader)().await.map_err(Arc::new);
+                            let value = match &grammar_result {
+                                Ok(grammar) => AvailableGrammar::Loaded(None, grammar.clone()),
+                                Err(_) => AvailableGrammar::AsyncUnloaded(loader),
+                            };
+
+                            log::trace!("finish loading async grammar {name:?}");
+                            let old_value = this.state.write().grammars.insert(name, value);
+                            if let Some(AvailableGrammar::AsyncLoading(txs)) = old_value {
+                                for tx in txs {
+                                    tx.send(grammar_result.clone()).ok();
+                                }
+                            }
+                        })
+                        .detach();
                 }
                 #[cfg(target_family = "wasm")]
                 AvailableGrammar::Unloaded(_) => {
@@ -978,7 +1064,7 @@ impl LanguageRegistry {
                     log::trace!("start loading grammar {name:?}");
                     let this = self.clone();
                     let wasm_path = wasm_path.clone();
-                    *grammar = AvailableGrammar::Loading(wasm_path.clone(), vec![tx]);
+                    *grammar = AvailableGrammar::Loading(Some(wasm_path.clone()), vec![tx]);
                     self.executor
                         .spawn(async move {
                             let grammar_result = maybe!({
@@ -998,7 +1084,9 @@ impl LanguageRegistry {
                             .map_err(Arc::new);
 
                             let value = match &grammar_result {
-                                Ok(grammar) => AvailableGrammar::Loaded(wasm_path, grammar.clone()),
+                                Ok(grammar) => {
+                                    AvailableGrammar::Loaded(Some(wasm_path), grammar.clone())
+                                }
                                 Err(error) => AvailableGrammar::LoadFailed(error.clone()),
                             };
 
@@ -1152,6 +1240,7 @@ impl LanguageRegistryState {
 
     fn reload(&mut self) {
         self.languages.clear();
+        self.grammar_retry_after.clear();
         self.version += 1;
         self.reload_count += 1;
         self.available_languages.mark_all_unloaded();
@@ -1357,5 +1446,130 @@ mod tests {
         assert!(update.removed().is_empty() && update.registrations().is_empty());
         assert_eq!(registry.version(), version);
         assert_eq!(registry.reload_count(), reload_count + 1);
+    }
+
+    #[gpui::test]
+    async fn test_async_grammar_deduplicates_concurrent_loads(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
+
+        registry.register_async_grammar(
+            "shared_async",
+            Arc::new({
+                let load_count = load_count.clone();
+                let gate_rx = gate_rx.clone();
+                move || {
+                    load_count.fetch_add(1, Ordering::SeqCst);
+                    let rx = gate_rx.lock().take();
+                    async move {
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok(ParseableLanguage::from(tree_sitter::Language::from(
+                            tree_sitter_json::LANGUAGE,
+                        )))
+                    }
+                    .boxed()
+                }
+            }),
+        );
+
+        for (name, suffix) in [("AsyncOne", "a1"), ("AsyncTwo", "a2")] {
+            registry.register_test_language(LanguageConfig {
+                name: LanguageName::new_static(name),
+                grammar: Some(Arc::from("shared_async")),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec![suffix.into()],
+                    ..LanguageMatcher::default()
+                }),
+                ..LanguageConfig::default()
+            });
+        }
+
+        let first = registry.language_for_name("AsyncOne");
+        let second = registry.language_for_name("AsyncTwo");
+        cx.executor().run_until_parked();
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+
+        gate_tx.send(()).unwrap();
+        let (lang_one, lang_two) = futures::join!(first, second);
+        assert!(lang_one.unwrap().grammar().is_some());
+        assert!(lang_two.unwrap().grammar().is_some());
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_async_grammar_failure_degrades_gracefully_and_recovers(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.set_allow_grammar_load_fallback(true);
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        registry.register_async_grammar(
+            "flaky_async",
+            Arc::new({
+                let attempts = attempts.clone();
+                move || {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            anyhow::bail!("transient fetch error");
+                        }
+                        Ok(ParseableLanguage::from(tree_sitter::Language::from(
+                            tree_sitter_json::LANGUAGE,
+                        )))
+                    }
+                    .boxed()
+                }
+            }),
+        );
+
+        registry.register_test_language(LanguageConfig {
+            name: LanguageName::new_static("FlakyLang"),
+            grammar: Some(Arc::from("flaky_async")),
+            tab_size: std::num::NonZeroU32::new(2),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["flaky".into()],
+                ..LanguageMatcher::default()
+            }),
+            ..LanguageConfig::default()
+        });
+
+        let degraded = registry.language_for_name("FlakyLang").await.unwrap();
+        assert_eq!(degraded.name().as_ref(), "FlakyLang");
+        assert_eq!(degraded.config.tab_size, std::num::NonZeroU32::new(2));
+        assert!(degraded.grammar().is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            &degraded,
+            &registry.language_for_name("FlakyLang").await.unwrap()
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        cx.executor().advance_clock(GRAMMAR_RETRY_DELAY);
+        let recovered = registry.language_for_name("FlakyLang").await.unwrap();
+        assert!(recovered.grammar().is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    async fn test_async_grammar_failure_errors_when_fallback_disabled(cx: &mut TestAppContext) {
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.register_async_grammar(
+            "broken_async",
+            Arc::new(|| async { anyhow::bail!("broken wasm") }.boxed()),
+        );
+        registry.register_test_language(LanguageConfig {
+            name: LanguageName::new_static("BrokenLang"),
+            grammar: Some(Arc::from("broken_async")),
+            ..LanguageConfig::default()
+        });
+
+        assert!(registry.language_for_name("BrokenLang").await.is_err());
     }
 }

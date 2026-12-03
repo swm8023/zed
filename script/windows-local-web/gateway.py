@@ -190,7 +190,9 @@ def app_for(host, web, workspace, binary, state, token, session, *,
         if len(version) != 64 or any(character not in "0123456789abcdef" for character in version):
             raise ValueError("Invalid version in Web bundle")
         bundle_url = f"/web/{version}"
-        entry_point = entry_point.replace("/web/zed_web_workspace.js", f"{bundle_url}/zed_web_workspace.js")
+        entry_point = entry_point.replace(
+            'new URL("/web/", location.href)', f'new URL("{bundle_url}/", location.href)'
+        )
         versioned_assets.append(Mount(bundle_url, WebAssets(directory=web)))
     compressed_entry_point = brotli.compress(entry_point.encode(), quality=11)
 

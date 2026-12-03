@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use extension::ExtensionManifest;
-use language::LanguageConfig;
+use language::{LanguageConfig, QueryFile};
 use serde_json::{Map, Value, json};
 use settings::SemanticTokenRules;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -13,9 +14,12 @@ use std::{
 
 const MAX_PROFILE_ASSETS: usize = 24 << 20;
 const MAX_CONFIG_FILE: usize = 1 << 20;
+const MAX_EXTENSION_GRAMMAR_BYTES: usize = 32 << 20;
+const MAX_EXTENSION_QUERY_BYTES: usize = 1 << 20;
 
 struct WebLanguageEntry {
     name: String,
+    builtin_asset: Option<String>,
     config_toml: String,
     lsp_adapters: Vec<String>,
     semantic_token_rules: Option<SemanticTokenRules>,
@@ -25,6 +29,9 @@ impl WebLanguageEntry {
     fn into_json(self) -> Result<Value> {
         let mut map = Map::new();
         map.insert("name".to_owned(), Value::String(self.name));
+        if let Some(builtin_asset) = self.builtin_asset {
+            map.insert("builtin_asset".to_owned(), Value::String(builtin_asset));
+        }
         map.insert("config_toml".to_owned(), Value::String(self.config_toml));
         map.insert("lsp_adapters".to_owned(), json!(self.lsp_adapters));
         if let Some(rules) = self.semantic_token_rules {
@@ -70,7 +77,8 @@ fn profile(config_dir: &Path, extensions_dir: &Path) -> Result<Value> {
         }
     }
 
-    let (languages, available_lsp_adapters) = collect_web_languages(extensions_dir);
+    let (languages, available_lsp_adapters, extension_grammars) =
+        collect_web_languages(extensions_dir);
     let languages: Vec<Value> = languages
         .into_iter()
         .map(WebLanguageEntry::into_json)
@@ -82,15 +90,19 @@ fn profile(config_dir: &Path, extensions_dir: &Path) -> Result<Value> {
         "assets": assets.entries,
         "languages": languages,
         "available_lsp_adapters": available_lsp_adapters,
+        "extension_grammars": extension_grammars,
     }))
 }
 
-fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<String>) {
+fn collect_web_languages(
+    extensions_dir: &Path,
+) -> (Vec<WebLanguageEntry>, Vec<String>, BTreeMap<String, String>) {
     let mut languages: BTreeMap<String, WebLanguageEntry> = BTreeMap::new();
     let mut available_adapters: BTreeSet<String> = languages::builtin_available_lsp_adapters()
         .iter()
         .map(|name| (*name).to_owned())
         .collect();
+    let mut extension_grammars: BTreeMap<String, String> = BTreeMap::new();
 
     for builtin in languages::builtin_web_languages() {
         let name = builtin.name.to_string();
@@ -104,6 +116,7 @@ fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<S
             name.clone(),
             WebLanguageEntry {
                 name,
+                builtin_asset: Some(builtin.asset_name.to_owned()),
                 config_toml: builtin.config_toml,
                 lsp_adapters,
                 semantic_token_rules: builtin.semantic_token_rules,
@@ -131,6 +144,16 @@ fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<S
             }
         };
 
+        for grammar_name in manifest.grammars.keys() {
+            let Some(grammar_path) = resolve_extension_grammar_path(&extension_dir, grammar_name)
+            else {
+                continue;
+            };
+            if let Ok(bytes) = read_bounded_file(&grammar_path, MAX_EXTENSION_GRAMMAR_BYTES) {
+                extension_grammars.insert(grammar_name.to_string(), sha256_hex(&bytes));
+            }
+        }
+
         for language_rel_path in &manifest.languages {
             let language_dir = extension_dir.join(language_rel_path.as_std_path());
             let config_path = language_dir.join(LanguageConfig::FILE_NAME);
@@ -151,13 +174,16 @@ fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<S
             languages
                 .entry(language_name.clone())
                 .and_modify(|entry| {
-                    entry.config_toml = config_toml.clone();
+                    if entry.builtin_asset.is_none() {
+                        entry.config_toml = config_toml.clone();
+                    }
                     if semantic_token_rules.is_some() {
                         entry.semantic_token_rules = semantic_token_rules.clone();
                     }
                 })
                 .or_insert_with(|| WebLanguageEntry {
                     name: language_name,
+                    builtin_asset: None,
                     config_toml,
                     lsp_adapters: Vec::new(),
                     semantic_token_rules,
@@ -189,7 +215,131 @@ fn collect_web_languages(extensions_dir: &Path) -> (Vec<WebLanguageEntry>, Vec<S
     (
         languages.into_values().collect(),
         available_adapters.into_iter().collect(),
+        extension_grammars,
     )
+}
+
+fn is_safe_single_component(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn resolve_extension_grammar_path(extension_dir: &Path, grammar_name: &str) -> Option<PathBuf> {
+    if !is_safe_single_component(grammar_name)
+        || grammars::builtin_grammar_wasm_file(grammar_name).is_some()
+    {
+        return None;
+    }
+    let mut grammar_path = extension_dir.join("grammars");
+    grammar_path.push(grammar_name);
+    grammar_path.set_extension("wasm");
+    grammar_path.is_file().then_some(grammar_path)
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "not a regular file");
+    anyhow::ensure!(
+        metadata.len() <= max_bytes as u64,
+        "file exceeds maximum size of {max_bytes} bytes"
+    );
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "file exceeds maximum size of {max_bytes} bytes"
+    );
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+pub(crate) fn load_extension_grammar(
+    extensions_dir: &Path,
+    grammar_name: &str,
+) -> Result<(Vec<u8>, String)> {
+    anyhow::ensure!(
+        is_safe_single_component(grammar_name),
+        "invalid grammar name {grammar_name:?}"
+    );
+    anyhow::ensure!(
+        grammars::builtin_grammar_wasm_file(grammar_name).is_none(),
+        "grammar {grammar_name:?} is provided by built-in web assets"
+    );
+
+    let mut matched_path = None;
+    for extension_dir in installed_extension_dirs(extensions_dir) {
+        let Ok(manifest) = ExtensionManifest::load_sync_with_languages(&extension_dir) else {
+            continue;
+        };
+        if manifest.grammars.contains_key(grammar_name)
+            && let Some(path) = resolve_extension_grammar_path(&extension_dir, grammar_name)
+        {
+            matched_path = Some(path);
+        }
+    }
+
+    let path = matched_path
+        .with_context(|| format!("extension grammar {grammar_name:?} not found"))?;
+    let bytes = read_bounded_file(&path, MAX_EXTENSION_GRAMMAR_BYTES)?;
+    let sha256 = sha256_hex(&bytes);
+    Ok((bytes, sha256))
+}
+
+pub(crate) fn load_extension_language_queries(
+    extensions_dir: &Path,
+    language_name: &str,
+) -> Result<Vec<(String, String)>> {
+    anyhow::ensure!(!language_name.is_empty(), "empty language name");
+    let mut matched_dir = None;
+    for extension_dir in installed_extension_dirs(extensions_dir) {
+        let Ok(manifest) = ExtensionManifest::load_sync_with_languages(&extension_dir) else {
+            continue;
+        };
+        for language_rel_path in &manifest.languages {
+            let language_dir = extension_dir.join(language_rel_path.as_std_path());
+            let config_path = language_dir.join(LanguageConfig::FILE_NAME);
+            let Ok(config_toml) = fs::read_to_string(&config_path) else {
+                continue;
+            };
+            let Ok(parsed_config) = LanguageConfig::from_toml(&config_toml) else {
+                continue;
+            };
+            if parsed_config.name.as_ref() == language_name {
+                matched_dir = Some(language_dir);
+            }
+        }
+    }
+
+    let language_dir = matched_dir
+        .with_context(|| format!("extension language {language_name:?} not found"))?;
+    let mut queries = BTreeMap::new();
+    for entry in fs::read_dir(&language_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if file_name.parse::<QueryFile>().is_err() {
+            continue;
+        }
+        let bytes = read_bounded_file(&path, MAX_EXTENSION_QUERY_BYTES)?;
+        let contents = String::from_utf8(bytes)
+            .map_err(|error| anyhow!("invalid UTF-8 in query file {file_name}: {error}"))?;
+        queries.insert(file_name.to_owned(), contents);
+    }
+
+    Ok(queries.into_iter().collect())
 }
 
 fn installed_extension_dirs(extensions_dir: &Path) -> Vec<PathBuf> {
@@ -427,6 +577,75 @@ schema_version = 1
         assert!(available.contains(&"tailwindcss-language-server"));
         assert!(available.contains(&"clice"));
         assert!(available.contains(&"csharp-ls"));
+        assert_eq!(cpp["builtin_asset"], json!("cpp"));
+        assert!(csharp.get("builtin_asset").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn exports_extension_grammars_sha256_and_enforces_loader_boundaries() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let config = temporary.path().join("config");
+        let extensions = temporary.path().join("extensions");
+        let csharp_dir = extensions.join("installed/csharp");
+        fs::create_dir_all(csharp_dir.join("grammars"))?;
+        fs::create_dir_all(csharp_dir.join("languages/csharp"))?;
+        fs::write(
+            csharp_dir.join("extension.toml"),
+            r#"
+id = "csharp"
+name = "C#"
+version = "1.3.0"
+schema_version = 1
+
+[grammars.c_sharp]
+repository = "https://example.invalid/c-sharp"
+rev = "abc"
+
+[grammars.rust]
+repository = "https://example.invalid/rust"
+rev = "def"
+"#,
+        )?;
+        fs::write(
+            csharp_dir.join("languages/csharp/config.toml"),
+            "name = \"CSharp\"\ngrammar = \"c_sharp\"\npath_suffixes = [\"cs\"]\n",
+        )?;
+        fs::write(
+            csharp_dir.join("languages/csharp/highlights.scm"),
+            "(identifier) @variable\n",
+        )?;
+        fs::write(
+            csharp_dir.join("languages/csharp/ignored.txt"),
+            "not a query file\n",
+        )?;
+        let fake_wasm = b"\0asm\x01\0\0\0fake-csharp-grammar";
+        fs::write(csharp_dir.join("grammars/c_sharp.wasm"), fake_wasm)?;
+        fs::write(csharp_dir.join("grammars/rust.wasm"), b"should-not-override-builtin")?;
+        fs::write(extensions.join("secret.wasm"), b"outside-installed")?;
+
+        let exported = profile(&config, &extensions)?;
+        let grammars = exported["extension_grammars"]
+            .as_object()
+            .context("missing extension_grammars")?;
+        let expected_sha = sha256_hex(fake_wasm);
+        assert_eq!(grammars.get("c_sharp"), Some(&json!(expected_sha)));
+        assert!(!grammars.contains_key("rust"));
+
+        let (loaded_bytes, loaded_sha) = load_extension_grammar(&extensions, "c_sharp")?;
+        assert_eq!(loaded_bytes, fake_wasm);
+        assert_eq!(loaded_sha, expected_sha);
+
+        assert!(load_extension_grammar(&extensions, "../secret").is_err());
+        assert!(load_extension_grammar(&extensions, "rust").is_err());
+        assert!(load_extension_grammar(&extensions, "nonexistent").is_err());
+
+        let queries = load_extension_language_queries(&extensions, "CSharp")?;
+        assert_eq!(
+            queries,
+            vec![("highlights.scm".to_owned(), "(identifier) @variable\n".to_owned())]
+        );
+        assert!(load_extension_language_queries(&extensions, "UnknownLang").is_err());
         Ok(())
     }
 

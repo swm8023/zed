@@ -6318,4 +6318,131 @@ fn test_web_request_allows_format_buffers() {
             buffer_ranges: Vec::new(),
         }
     )));
+    assert!(crate::web_request_allowed(&Payload::GetExtensionGrammar(
+        proto::GetExtensionGrammar {
+            grammar_name: "c_sharp".to_owned(),
+        }
+    )));
+    assert!(crate::web_request_allowed(
+        &Payload::GetExtensionLanguageQueries(proto::GetExtensionLanguageQueries {
+            language_name: "CSharp".to_owned(),
+        })
+    ));
+}
+
+#[gpui::test]
+async fn test_browser_workspace_serves_extension_grammar_and_queries_rpc(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use futures::AsyncReadExt as _;
+
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::Project::init(cx);
+    });
+    init_logger();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let extensions_dir = temp_dir.path().join("extensions");
+    let csharp_dir = extensions_dir.join("installed/csharp");
+    std::fs::create_dir_all(csharp_dir.join("grammars")).unwrap();
+    std::fs::create_dir_all(csharp_dir.join("languages/csharp")).unwrap();
+    std::fs::write(
+        csharp_dir.join("extension.toml"),
+        r#"
+id = "csharp"
+name = "C#"
+version = "1.3.0"
+schema_version = 1
+
+[grammars.c_sharp]
+repository = "https://example.invalid/c-sharp"
+rev = "abc"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        csharp_dir.join("languages/csharp/config.toml"),
+        "name = \"CSharp\"\ngrammar = \"c_sharp\"\npath_suffixes = [\"cs\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        csharp_dir.join("languages/csharp/highlights.scm"),
+        "(identifier) @variable\n",
+    )
+    .unwrap();
+    let raw_wasm = b"\0asm\x01\0\0\0synthetic-csharp-grammar-payload-repeated-repeated";
+    std::fs::write(csharp_dir.join("grammars/c_sharp.wasm"), raw_wasm).unwrap();
+
+    let fs = FakeFs::new(server_cx.executor());
+    let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
+    let http_client = Arc::new(BlockedHttpClient);
+    let node_runtime = NodeRuntime::unavailable();
+    let languages = Arc::new(LanguageRegistry::test(server_cx.executor()));
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let _headless = server_cx.new(|cx| {
+        HeadlessProject::new_with_scope(
+            crate::HeadlessAppState {
+                session: ssh_server_client,
+                fs: fs.clone(),
+                http_client,
+                node_runtime,
+                languages,
+                extension_host_proxy: proxy,
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            Some(crate::headless_project::BrowserWorkspaceConfig {
+                host_fs: fs.clone(),
+                desktop_extensions_dir: extensions_dir,
+            }),
+            cx,
+        )
+    });
+
+    let ssh = RemoteClient::connect_mock(opts, cx).await;
+    let proto_client = ssh.read_with(cx, |client, _| client.proto_client());
+
+    let grammar_response = proto_client
+        .request(proto::GetExtensionGrammar {
+            grammar_name: "c_sharp".to_owned(),
+        })
+        .await
+        .unwrap();
+    let mut decoder =
+        async_compression::futures::bufread::GzipDecoder::new(grammar_response.gzipped_wasm.as_slice());
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed).await.unwrap();
+    assert_eq!(decompressed, raw_wasm);
+    assert_eq!(grammar_response.sha256.len(), 64);
+
+    assert!(
+        proto_client
+            .request(proto::GetExtensionGrammar {
+                grammar_name: "../secret".to_owned(),
+            })
+            .await
+            .is_err()
+    );
+
+    let queries_response = proto_client
+        .request(proto::GetExtensionLanguageQueries {
+            language_name: "CSharp".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(queries_response.queries.len(), 1);
+    assert_eq!(queries_response.queries[0].name, "highlights.scm");
+    assert_eq!(
+        queries_response.queries[0].contents,
+        "(identifier) @variable\n"
+    );
 }

@@ -502,7 +502,11 @@ message Envelope {
     ExecuteLspCommandResponse execute_lsp_command_response = 492;
     RefreshDocumentHighlights refresh_document_highlights = 493;
     GetTerminalShell get_terminal_shell = 494;
-    GetTerminalShellResponse get_terminal_shell_response = 495; // current max
+    GetTerminalShellResponse get_terminal_shell_response = 495;
+    GetExtensionGrammar get_extension_grammar = 496;
+    GetExtensionGrammarResponse get_extension_grammar_response = 497;
+    GetExtensionLanguageQueries get_extension_language_queries = 498;
+    GetExtensionLanguageQueriesResponse get_extension_language_queries_response = 499; // current max
   }
 
   reserved 87 to 88;

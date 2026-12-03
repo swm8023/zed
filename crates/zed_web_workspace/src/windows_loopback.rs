@@ -456,6 +456,7 @@ pub fn open(
     arch: RemoteArch,
     endpoint: String,
     app_state: Arc<workspace::AppState>,
+    grammar_loader: Arc<crate::grammar_loader::WebGrammarLoader>,
     restore_layout: bool,
     remaining_drafts: Vec<BrowserDraft>,
     cx: &mut App,
@@ -477,6 +478,9 @@ pub fn open(
             })
             .await?
             .context("Windows loopback connection cancelled")?;
+
+        let proto_client = session.read_with(cx, |client, _| client.proto_client());
+        grammar_loader.set_proto_client(proto_client);
 
         let (project, window) = cx.update(|cx| -> Result<_> {
             let project = project::Project::remote(

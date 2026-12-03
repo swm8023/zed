@@ -1,6 +1,7 @@
 #![cfg(target_family = "wasm")]
 
 mod global_config;
+mod grammar_loader;
 mod windows_loopback;
 mod workspace_state;
 
@@ -26,6 +27,7 @@ use wasm_bindgen::prelude::*;
 use workspace::{AppState, Workspace, WorkspaceStore};
 
 use global_config::GlobalConfig;
+use grammar_loader::WebGrammarLoader;
 
 struct BrowserPlatform(Rc<gpui_web::WebPlatform>);
 
@@ -39,6 +41,7 @@ pub async fn start_workspace(
     session_path: Option<String>,
     saved_workspace: Option<String>,
     saved_drafts: Option<String>,
+    asset_base: Option<String>,
 ) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     gpui_web::init_logging();
@@ -49,6 +52,7 @@ pub async fn start_workspace(
         session_path.as_deref(),
         saved_workspace.as_deref(),
         saved_drafts.as_deref(),
+        asset_base.as_deref(),
     )
     .await
     .map_err(|error| JsValue::from_str(&format!("{error:#}")))
@@ -85,6 +89,7 @@ async fn launch_workspace(
     session_path: Option<&str>,
     saved_workspace: Option<&str>,
     saved_drafts: Option<&str>,
+    asset_base: Option<&str>,
 ) -> Result<()> {
     let global_config =
         GlobalConfig::parse(global_config).context("Loading the global Zed configuration")?;
@@ -121,6 +126,9 @@ async fn launch_workspace(
         );
     }
     let managed = endpoint != "/";
+    let asset_base = asset_base
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{origin}/web/"));
     let sql_client = wasm_rpc::RpcClient::connect(&format!("{socket_origin}{endpoint}sql-rpc"))?;
     sqlez::remote_sql::set_sql_endpoint(format!("{origin}{endpoint}sql"));
     sqlez::remote_sql::set_async_sql_client(sql_client);
@@ -168,17 +176,20 @@ async fn launch_workspace(
             cx.set_global(app_db);
             cx.set_global(BrowserPlatform(platform));
             let session = cx.new(|cx| session::AppSession::new(session, cx));
-            let task = initialize(session, &global_config, managed, cx).map(|state| {
-                windows_loopback::open(
-                    path,
-                    arch,
-                    proxy_endpoint,
-                    state,
-                    restore_layout,
-                    remaining_drafts,
-                    cx,
-                )
-            });
+            let task = initialize(session, &global_config, &asset_base, managed, cx).map(
+                |(state, grammar_loader)| {
+                    windows_loopback::open(
+                        path,
+                        arch,
+                        proxy_endpoint,
+                        state,
+                        grammar_loader,
+                        restore_layout,
+                        remaining_drafts,
+                        cx,
+                    )
+                },
+            );
             cx.spawn(async move |_cx| {
                 let result = match task {
                     Ok(task) => task.await,
@@ -198,9 +209,10 @@ async fn launch_workspace(
 fn initialize(
     session: gpui::Entity<session::AppSession>,
     global_config: &GlobalConfig,
+    asset_base: &str,
     managed: bool,
     cx: &mut App,
-) -> Result<Arc<AppState>> {
+) -> Result<(Arc<AppState>, Arc<WebGrammarLoader>)> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     release_channel::init(semver::Version::parse(VERSION)?, cx);
     settings::init(cx);
@@ -213,11 +225,25 @@ fn initialize(
     let fs: Arc<dyn fs::Fs> = Arc::new(fs::WasmFs);
     <dyn fs::Fs>::set_global(fs.clone(), cx);
     let languages = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
-    languages.register_web_grammar("rust", || Ok(tree_sitter_rust::LANGUAGE.into()));
-    languages.register_web_grammar("go", || Ok(tree_sitter_go::LANGUAGE.into()));
-    languages.register_web_grammar("regex", || Ok(tree_sitter_regex::LANGUAGE.into()));
-    languages.register_web_grammar("gitcommit", || Ok(tree_sitter_gitcommit::LANGUAGE.into()));
-    languages.register_web_grammar("tsx", || Ok(tree_sitter_typescript::LANGUAGE_TSX.into()));
+    let grammar_loader = Arc::new(WebGrammarLoader::new(asset_base.to_owned()));
+    for &grammar_name in grammars::BUILTIN_GRAMMAR_NAMES {
+        if let Some(wasm_file) = grammars::builtin_grammar_wasm_file(grammar_name) {
+            languages.register_async_grammar(
+                grammar_name,
+                grammar_loader.builtin_grammar_loader(grammar_name.to_owned(), wasm_file),
+            );
+        }
+    }
+    for (grammar_name, sha256) in &global_config.extension_grammars {
+        if grammars::builtin_grammar_wasm_file(grammar_name).is_some() {
+            continue;
+        }
+        languages.register_async_grammar(
+            grammar_name.as_str(),
+            grammar_loader.extension_grammar_loader(grammar_name.clone(), sha256.clone()),
+        );
+    }
+
     if global_config.languages.is_empty() {
         languages.register_lsp_adapter(
             grammars::load_config("rust").name,
@@ -227,13 +253,37 @@ fn initialize(
         );
         languages.register_lsp_adapter(
             grammars::load_config("go").name,
-            Arc::new(RemoteLanguageServer(LanguageServerName::new_static("gopls"))),
+            Arc::new(RemoteLanguageServer(LanguageServerName::new_static(
+                "gopls",
+            ))),
         );
-        register_language(&languages, "rust");
-        register_language(&languages, "go");
-        register_language(&languages, "regex");
-        register_language(&languages, "gitcommit");
-        register_language(&languages, "tsx");
+        for asset in [
+            "bash",
+            "c",
+            "cpp",
+            "css",
+            "diff",
+            "env",
+            "gitcommit",
+            "go",
+            "gomod",
+            "gowork",
+            "javascript",
+            "jsdoc",
+            "json",
+            "jsonc",
+            "markdown",
+            "markdown-inline",
+            "python",
+            "regex",
+            "rust",
+            "tsx",
+            "typescript",
+            "yaml",
+            "zed-keybind-context",
+        ] {
+            register_language(&languages, asset);
+        }
     } else {
         for entry in &global_config.languages {
             let mut config = match LanguageConfig::from_toml(&entry.config_toml) {
@@ -256,19 +306,27 @@ fn initialize(
                     ))),
                 );
             }
-            if let Some(asset) = embedded_web_language_asset(config.name.as_ref()) {
-                register_web_language_with_embedded_queries(&languages, config, asset);
-            } else {
+            let has_available_grammar = config.grammar.as_deref().is_some_and(|grammar| {
+                grammars::builtin_grammar_wasm_file(grammar).is_some()
+                    || global_config.extension_grammars.contains_key(grammar)
+            });
+            if !has_available_grammar {
                 config.grammar = None;
-                register_lightweight_language(&languages, config);
+            }
+            if let Some(asset) = entry
+                .builtin_asset
+                .as_deref()
+                .or_else(|| builtin_web_language_asset(config.name.as_ref()))
+            {
+                register_web_language_with_embedded_queries(&languages, config, asset.to_owned());
+            } else {
+                register_extension_language(&languages, config, grammar_loader.clone());
             }
         }
         for adapter in &global_config.available_lsp_adapters {
             let name = LanguageServerName::from(adapter.as_str());
-            languages.register_available_lsp_adapter(
-                name.clone(),
-                Arc::new(RemoteLanguageServer(name)),
-            );
+            languages
+                .register_available_lsp_adapter(name.clone(), Arc::new(RemoteLanguageServer(name)));
         }
     }
     {
@@ -364,7 +422,7 @@ fn initialize(
         MenuItem::action("Split Right", workspace::SplitRight::default()),
     ])]);
     global_config.load_keymap(cx)?;
-    Ok(state)
+    Ok((state, grammar_loader))
 }
 
 fn dispatch_workspace_event(name: &str) {
@@ -420,26 +478,44 @@ fn initialize_pane_toolbar(
     });
 }
 
-fn embedded_web_language_asset(language_name: &str) -> Option<&'static str> {
+fn builtin_web_language_asset(language_name: &str) -> Option<&'static str> {
     match language_name {
-        "Rust" => Some("rust"),
-        "Go" => Some("go"),
-        "Regex" => Some("regex"),
+        "Shell Script" => Some("bash"),
+        "C" => Some("c"),
+        "C++" => Some("cpp"),
+        "CSS" => Some("css"),
+        "Diff" => Some("diff"),
+        "Env" => Some("env"),
         "Git Commit" => Some("gitcommit"),
+        "Go" => Some("go"),
+        "Go Mod" => Some("gomod"),
+        "Go Work" => Some("gowork"),
+        "JavaScript" => Some("javascript"),
+        "JSDoc" => Some("jsdoc"),
+        "JSON" => Some("json"),
+        "JSONC" => Some("jsonc"),
+        "Markdown" => Some("markdown"),
+        "Markdown-Inline" => Some("markdown-inline"),
+        "Python" => Some("python"),
+        "Regex" => Some("regex"),
+        "Rust" => Some("rust"),
         "TSX" => Some("tsx"),
+        "TypeScript" => Some("typescript"),
+        "YAML" => Some("yaml"),
+        "Zed Keybind Context" => Some("zed-keybind-context"),
         _ => None,
     }
 }
 
 fn register_language(registry: &LanguageRegistry, asset: &'static str) {
     let config = grammars::load_config(asset);
-    register_web_language_with_embedded_queries(registry, config, asset);
+    register_web_language_with_embedded_queries(registry, config, asset.to_owned());
 }
 
 fn register_web_language_with_embedded_queries(
     registry: &LanguageRegistry,
     config: LanguageConfig,
-    asset: &'static str,
+    asset: String,
 ) {
     registry.register_language(
         config.name.clone(),
@@ -449,10 +525,11 @@ fn register_web_language_with_embedded_queries(
         None,
         Arc::new(move || {
             let config = config.clone();
+            let asset = asset.clone();
             async move {
                 Ok(language::LoadedLanguage {
                     config,
-                    queries: grammars::load_queries(asset),
+                    queries: grammars::load_queries(&asset),
                     context_provider: None,
                     toolchain_provider: None,
                     manifest_name: None,
@@ -463,19 +540,41 @@ fn register_web_language_with_embedded_queries(
     );
 }
 
-fn register_lightweight_language(registry: &LanguageRegistry, config: LanguageConfig) {
+fn register_extension_language(
+    registry: &LanguageRegistry,
+    config: LanguageConfig,
+    grammar_loader: Arc<WebGrammarLoader>,
+) {
     registry.register_language(
         config.name.clone(),
-        None,
+        config.grammar.clone(),
         config.matcher.clone(),
         config.hidden,
         None,
         Arc::new(move || {
             let config = config.clone();
+            let grammar_loader = grammar_loader.clone();
             async move {
+                let queries = if config.grammar.is_some() {
+                    match grammar_loader
+                        .fetch_extension_queries(config.name.0.to_string())
+                        .await
+                    {
+                        Ok(queries) => queries,
+                        Err(error) => {
+                            log::warn!(
+                                "Failed to load extension queries for {}; continuing without Tree-sitter queries: {error:#}",
+                                config.name
+                            );
+                            LanguageQueries::default()
+                        }
+                    }
+                } else {
+                    LanguageQueries::default()
+                };
                 Ok(language::LoadedLanguage {
                     config,
-                    queries: LanguageQueries::default(),
+                    queries,
                     context_provider: None,
                     toolchain_provider: None,
                     manifest_name: None,

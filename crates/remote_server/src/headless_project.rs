@@ -75,6 +75,7 @@ pub struct HeadlessProject {
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
     initial_extensions_ready: Shared<Task<()>>,
+    desktop_extensions_dir: Option<PathBuf>,
 }
 
 pub(crate) struct BrowserWorkspaceConfig {
@@ -297,6 +298,9 @@ impl HeadlessProject {
             node_runtime,
             cx,
         );
+        let desktop_extensions_dir = browser_workspace
+            .as_ref()
+            .map(|config| config.desktop_extensions_dir.clone());
         let initial_extensions_ready = if let Some(config) = browser_workspace {
             extensions
                 .update(cx, |store, cx| {
@@ -325,6 +329,11 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_ping);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
+        session.add_request_handler(cx.weak_entity(), Self::handle_get_extension_grammar);
+        session.add_request_handler(
+            cx.weak_entity(),
+            Self::handle_get_extension_language_queries,
+        );
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -442,6 +451,7 @@ impl HeadlessProject {
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
             initial_extensions_ready,
+            desktop_extensions_dir,
         }
     }
 
@@ -1511,6 +1521,57 @@ impl HeadlessProject {
 
         Ok(proto::GetTerminalShellResponse {
             shell: Some(task::shell_to_proto(shell)),
+        })
+    }
+
+    async fn handle_get_extension_grammar(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetExtensionGrammar>,
+        cx: AsyncApp,
+    ) -> Result<proto::GetExtensionGrammarResponse> {
+        let extensions_dir = this
+            .read_with(&cx, |this, _| this.desktop_extensions_dir.clone())
+            .context("extension grammar loading is only available in browser workspaces")?;
+        let grammar_name = envelope.payload.grammar_name;
+        let (raw_wasm, sha256) = cx
+            .background_spawn(async move {
+                crate::web_profile::load_extension_grammar(&extensions_dir, &grammar_name)
+            })
+            .await?;
+        let gzipped_wasm = cx
+            .background_spawn(async move {
+                use futures::AsyncWriteExt as _;
+                let mut encoder = async_compression::futures::write::GzipEncoder::new(Vec::new());
+                encoder.write_all(&raw_wasm).await?;
+                encoder.close().await?;
+                anyhow::Ok(encoder.into_inner())
+            })
+            .await?;
+        Ok(proto::GetExtensionGrammarResponse {
+            gzipped_wasm,
+            sha256,
+        })
+    }
+
+    async fn handle_get_extension_language_queries(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetExtensionLanguageQueries>,
+        cx: AsyncApp,
+    ) -> Result<proto::GetExtensionLanguageQueriesResponse> {
+        let extensions_dir = this
+            .read_with(&cx, |this, _| this.desktop_extensions_dir.clone())
+            .context("extension language queries are only available in browser workspaces")?;
+        let language_name = envelope.payload.language_name;
+        let queries = cx
+            .background_spawn(async move {
+                crate::web_profile::load_extension_language_queries(&extensions_dir, &language_name)
+            })
+            .await?;
+        Ok(proto::GetExtensionLanguageQueriesResponse {
+            queries: queries
+                .into_iter()
+                .map(|(name, contents)| proto::ExtensionLanguageQuery { name, contents })
+                .collect(),
         })
     }
 }

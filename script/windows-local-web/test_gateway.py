@@ -13,7 +13,15 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         root = Path(directory.name)
         web = root / "web"
         web.mkdir()
-        (web / "index.html").write_text("<html></html>", encoding="utf-8")
+        (web / "index.html").write_text(
+            Path(__file__).with_name("index.html").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.bundle_version = "a" * 64
+        (web / "bundle.version").write_text(self.bundle_version, encoding="ascii")
+        grammars = web / "grammars"
+        grammars.mkdir()
+        (grammars / "cpp.wasm").write_bytes(b"grammar")
+        (grammars / "cpp.wasm.br").write_bytes(b"compressed grammar")
         config = web / ".." / "config"
         config.mkdir()
         (config / "settings.json").write_text('{"theme":"Example"}', encoding="utf-8")
@@ -52,7 +60,11 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             "headers": [(b"host", host.encode("ascii")), *headers],
         }
         await asyncio.wait_for(self.app(scope, receive, send), timeout=5)
-        return next(message for message in messages if message["type"] == "http.response.start")
+        response = next(message for message in messages if message["type"] == "http.response.start")
+        response["body"] = b"".join(
+            message.get("body", b"") for message in messages if message["type"] == "http.response.body"
+        )
+        return response
 
     async def test_expected_host_keeps_security_headers(self):
         response = await self.request("workspace.test")
@@ -65,6 +77,22 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
     async def test_unexpected_host_is_rejected(self):
         response = await self.request("other.test")
         self.assertEqual(response["status"], 400)
+
+    async def test_workspace_loads_grammars_from_the_versioned_bundle(self):
+        cookie = (b"cookie", f"{SESSION_COOKIE}=test-session".encode("ascii"))
+        bundle_url = f"/web/{self.bundle_version}/"
+        response = await self.request("workspace.test", "/workspace", (cookie,))
+        self.assertIn(f'new URL("{bundle_url}", location.href)'.encode(), response["body"])
+
+        response = await self.request(
+            "workspace.test", bundle_url + "grammars/cpp.wasm", ((b"accept-encoding", b"br"),)
+        )
+        self.assertEqual(response["status"], 200)
+        headers = dict(response["headers"])
+        self.assertEqual(headers[b"content-type"], b"application/wasm")
+        self.assertEqual(headers[b"content-encoding"], b"br")
+        self.assertIn(b"immutable", headers[b"cache-control"])
+        self.assertEqual(response["body"], b"compressed grammar")
 
     async def test_startup_reads_configuration_through_a_noncanonical_path(self):
         cookie = (b"cookie", f"{SESSION_COOKIE}=test-session".encode("ascii"))

@@ -35,8 +35,10 @@ go_to_line.workspace = true
 gpui.workspace = true
 gpui_web.workspace = true
 grammars.workspace = true
+hex.workspace = true
 js-sys.workspace = true
 language.workspace = true
+language_core.workspace = true
 language_selector.workspace = true
 language_tools.workspace = true
 log.workspace = true
@@ -56,15 +58,12 @@ serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
 settings.workspace = true
+sha2.workspace = true
 sqlez.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 title_bar.workspace = true
-tree-sitter-gitcommit.workspace = true
-tree-sitter-go.workspace = true
-tree-sitter-regex.workspace = true
-tree-sitter-rust.workspace = true
-tree-sitter-typescript.workspace = true
+tree-sitter = { workspace = true, features = ["js-loader"] }
 ui.workspace = true
 util = { workspace = true, features = ["debug-embed"] }
 uuid = { workspace = true, features = ["v4", "js"] }

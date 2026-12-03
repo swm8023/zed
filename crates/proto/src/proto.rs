@@ -119,6 +119,10 @@ messages!(
     (GetDocumentHighlightsResponse, Background),
     (GetDocumentSymbols, Background),
     (GetDocumentSymbolsResponse, Background),
+    (GetExtensionGrammar, Background),
+    (GetExtensionGrammarResponse, Background),
+    (GetExtensionLanguageQueries, Background),
+    (GetExtensionLanguageQueriesResponse, Background),
     (GetHover, Background),
     (GetHoverResponse, Background),
     (GetNotifications, Foreground),
@@ -637,6 +641,11 @@ request_messages!(
     (SpawnKernel, SpawnKernelResponse),
     (KillKernel, Ack),
     (GetRemoteProfilingData, GetRemoteProfilingDataResponse),
+    (GetExtensionGrammar, GetExtensionGrammarResponse),
+    (
+        GetExtensionLanguageQueries,
+        GetExtensionLanguageQueriesResponse
+    ),
 );
 
 lsp_messages!(

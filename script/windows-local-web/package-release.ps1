@@ -19,7 +19,12 @@ foreach ($component in $web, $runtime) {
     if ($componentSource.Trim() -cne $SourceCommit) { throw "Zed build output at $component has a different source commit." }
 }
 
-foreach ($path in @(
+$grammarFiles = foreach ($grammar in (Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'grammars.psd1')).Grammars) {
+    Join-Path $web "grammars/$($grammar.Name).wasm"
+    Join-Path $web "grammars/$($grammar.Name).wasm.br"
+}
+
+foreach ($path in (@(
     $code
     (Join-Path $runtime 'bin/zed.exe')
     (Join-Path $runtime 'amd_ags_x64.dll')
@@ -34,7 +39,7 @@ foreach ($path in @(
     (Join-Path $web 'bundle.version')
     (Join-Path $web 'profile.version')
     (Join-Path $web 'appearance-licenses.txt')
-)) {
+) + $grammarFiles)) {
     $file = Get-Item -LiteralPath $path
     if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Expected a nonempty build output at $path." }
 }
