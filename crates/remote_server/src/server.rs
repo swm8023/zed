@@ -661,69 +661,7 @@ fn start_web_stdio(cx: &mut App) -> AnyProtoClient {
                 );
                 let message =
                     remote::protocol::read_message_with_len(&mut input, &mut buffer, size).await?;
-                if let Some(Payload::FormatBuffers(request)) = message.payload.as_ref()
-                    && request.trigger == proto::FormatTrigger::Save as i32
-                {
-                    // Saving edits works even when automatic formatters are disabled for Web.
-                    rejected
-                        .send(Envelope {
-                            responding_to: Some(message.id),
-                            payload: Some(Payload::FormatBuffersResponse(
-                                proto::FormatBuffersResponse {
-                                    transaction: Some(proto::ProjectTransaction::default()),
-                                },
-                            )),
-                            ..Default::default()
-                        })
-                        .await?;
-                    continue;
-                }
-                if matches!(
-                    message.payload.as_ref(),
-                    Some(
-                        Payload::Ping(_)
-                            | Payload::Ack(_)
-                            | Payload::Error(_)
-                            | Payload::RemoteStarted(_)
-                            | Payload::FlushBufferedMessages(_)
-                            | Payload::AllocateWorktreeIdResponse(_)
-                            | Payload::AddWorktree(_)
-                            | Payload::RemoveWorktree(_)
-                            | Payload::ListRemoteDirectory(_)
-                            | Payload::GetPathMetadata(_)
-                            | Payload::OpenBufferByPath(_)
-                            | Payload::OpenBufferById(_)
-                            | Payload::OpenNewBuffer(_)
-                            | Payload::OpenImageByPath(_)
-                            | Payload::CloseBuffer(_)
-                            | Payload::SaveBuffer(_)
-                            | Payload::UpdateBuffer(_)
-                            | Payload::SynchronizeBuffers(_)
-                            | Payload::ReloadBuffers(_)
-                            | Payload::CreateProjectEntry(_)
-                            | Payload::RenameProjectEntry(_)
-                            | Payload::ExpandProjectEntry(_)
-                            | Payload::ExpandAllForProjectEntry(_)
-                            | Payload::FindSearchCandidates(_)
-                            | Payload::FindSearchCandidatesCancelled(_)
-                            | Payload::RegisterBufferWithLanguageServers(_)
-                            | Payload::GetDefinition(_)
-                            | Payload::GetDeclaration(_)
-                            | Payload::GetTypeDefinition(_)
-                            | Payload::GetCompletions(_)
-                            | Payload::ResolveCompletionDocumentation(_)
-                            | Payload::GetHover(_)
-                            | Payload::InlayHints(_)
-                            | Payload::ResolveInlayHint(_)
-                            | Payload::LspQuery(_)
-                            | Payload::GetReferences(_)
-                            | Payload::GetDocumentHighlights(_)
-                    )
-                ) || message
-                    .payload
-                    .as_ref()
-                    .is_some_and(web_git_request_allowed)
-                {
+                if message.payload.as_ref().is_some_and(web_request_allowed) {
                     incoming_tx
                         .unbounded_send(message)
                         .context("Workspace disconnected")?;
@@ -768,6 +706,52 @@ fn start_web_stdio(cx: &mut App) -> AnyProtoClient {
     })
     .detach();
     RemoteClient::proto_client_from_channels(incoming_rx, outgoing_tx, cx, "web-server", false)
+}
+
+pub(crate) fn web_request_allowed(payload: &proto::envelope::Payload) -> bool {
+    use proto::envelope::Payload;
+
+    matches!(
+        payload,
+        Payload::Ping(_)
+            | Payload::Ack(_)
+            | Payload::Error(_)
+            | Payload::RemoteStarted(_)
+            | Payload::FlushBufferedMessages(_)
+            | Payload::AllocateWorktreeIdResponse(_)
+            | Payload::AddWorktree(_)
+            | Payload::RemoveWorktree(_)
+            | Payload::ListRemoteDirectory(_)
+            | Payload::GetPathMetadata(_)
+            | Payload::OpenBufferByPath(_)
+            | Payload::OpenBufferById(_)
+            | Payload::OpenNewBuffer(_)
+            | Payload::OpenImageByPath(_)
+            | Payload::CloseBuffer(_)
+            | Payload::SaveBuffer(_)
+            | Payload::UpdateBuffer(_)
+            | Payload::SynchronizeBuffers(_)
+            | Payload::ReloadBuffers(_)
+            | Payload::FormatBuffers(_)
+            | Payload::CreateProjectEntry(_)
+            | Payload::RenameProjectEntry(_)
+            | Payload::ExpandProjectEntry(_)
+            | Payload::ExpandAllForProjectEntry(_)
+            | Payload::FindSearchCandidates(_)
+            | Payload::FindSearchCandidatesCancelled(_)
+            | Payload::RegisterBufferWithLanguageServers(_)
+            | Payload::GetDefinition(_)
+            | Payload::GetDeclaration(_)
+            | Payload::GetTypeDefinition(_)
+            | Payload::GetCompletions(_)
+            | Payload::ResolveCompletionDocumentation(_)
+            | Payload::GetHover(_)
+            | Payload::InlayHints(_)
+            | Payload::ResolveInlayHint(_)
+            | Payload::LspQuery(_)
+            | Payload::GetReferences(_)
+            | Payload::GetDocumentHighlights(_)
+    ) || web_git_request_allowed(payload)
 }
 
 fn web_git_request_allowed(payload: &proto::envelope::Payload) -> bool {
@@ -870,7 +854,8 @@ fn run_application(
         json_schema_store::init(cx);
 
         let project = cx.new(|cx| {
-            let node_settings_rx = initialize_settings(session.clone(), fs.clone(), cx);
+            let node_settings_rx =
+                initialize_settings(session.clone(), fs.clone(), browser_workspace, cx);
 
             let proxy_url = read_proxy_settings(cx);
 
@@ -1378,37 +1363,49 @@ where
 fn initialize_settings(
     session: AnyProtoClient,
     fs: Arc<dyn Fs>,
+    browser_workspace: bool,
     cx: &mut App,
 ) -> watch::Receiver<Option<NodeBinaryOptions>> {
     let (user_settings_file_rx, watcher_task) =
         watch_config_file(cx.background_executor(), fs, paths::settings_file().clone());
 
-    handle_settings_file_changes(user_settings_file_rx, watcher_task, cx, {
-        move |err, _cx| {
-            if let Some(e) = err {
-                log::info!("Server settings failed to change: {}", e);
+    let toast_session = session.clone();
+    let settings_changed = move |err: Option<anyhow::Error>, _cx: &mut App| {
+        if let Some(e) = err {
+            log::info!("Server settings failed to change: {}", e);
 
-                session
-                    .send(proto::Toast {
-                        project_id: REMOTE_SERVER_PROJECT_ID,
-                        notification_id: "server-settings-failed".to_string(),
-                        message: format!(
-                            "Error in settings on remote host {:?}: {}",
-                            paths::settings_file(),
-                            e
-                        ),
-                    })
-                    .log_err();
-            } else {
-                session
-                    .send(proto::HideToast {
-                        project_id: REMOTE_SERVER_PROJECT_ID,
-                        notification_id: "server-settings-failed".to_string(),
-                    })
-                    .log_err();
-            }
+            toast_session
+                .send(proto::Toast {
+                    project_id: REMOTE_SERVER_PROJECT_ID,
+                    notification_id: "server-settings-failed".to_string(),
+                    message: format!(
+                        "Error in settings on remote host {:?}: {}",
+                        paths::settings_file(),
+                        e
+                    ),
+                })
+                .log_err();
+        } else {
+            toast_session
+                .send(proto::HideToast {
+                    project_id: REMOTE_SERVER_PROJECT_ID,
+                    notification_id: "server-settings-failed".to_string(),
+                })
+                .log_err();
         }
-    });
+    };
+
+    if browser_workspace {
+        handle_browser_user_settings_file_changes(
+            session,
+            user_settings_file_rx,
+            watcher_task,
+            cx,
+            settings_changed,
+        );
+    } else {
+        handle_settings_file_changes(user_settings_file_rx, watcher_task, cx, settings_changed);
+    }
 
     let (mut tx, rx) = watch::channel(None);
     let mut node_settings = None;
@@ -1442,6 +1439,57 @@ fn initialize_settings(
     .detach();
 
     rx
+}
+
+pub(crate) fn handle_browser_user_settings_file_changes(
+    session: AnyProtoClient,
+    mut user_settings_file: mpsc::UnboundedReceiver<String>,
+    watcher_task: gpui::Task<()>,
+    cx: &mut App,
+    settings_changed: impl Fn(Option<anyhow::Error>, &mut App) + 'static,
+) {
+    let initial_content = cx
+        .foreground_executor()
+        .block_on(user_settings_file.next())
+        .unwrap();
+    SettingsStore::update_global(cx, |store, cx| {
+        store
+            .set_user_settings(&initial_content, cx)
+            .result()
+            .log_err();
+    });
+    cx.spawn(async move |cx| {
+        let _watcher_task = watcher_task;
+        while let Some(user_settings_content) = user_settings_file.next().await {
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                let result = store.set_user_settings(&user_settings_content, cx).result();
+                match &result {
+                    Ok(_) => {
+                        let resolved =
+                            settings::resolve_user_settings_for_browser(&user_settings_content)
+                                .unwrap_or_else(|error| {
+                                    log::warn!(
+                                        "Could not resolve updated user settings for browser: {error:#}"
+                                    );
+                                    user_settings_content.clone()
+                                });
+                        session
+                            .send(proto::UpdateUserSettings {
+                                project_id: REMOTE_SERVER_PROJECT_ID,
+                                contents: resolved,
+                            })
+                            .log_err();
+                    }
+                    Err(err) => {
+                        log::error!("Failed to load user settings: {err}");
+                    }
+                }
+                settings_changed(result.err(), cx);
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
 }
 
 pub fn handle_settings_file_changes(

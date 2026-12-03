@@ -6075,3 +6075,247 @@ path_suffixes = ["cst"]
         "expected desktop extension language to be loaded before worktree/buffer open, got {server_languages:?}"
     );
 }
+
+#[gpui::test]
+async fn test_browser_workspace_loads_full_project_settings_and_tasks(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::Project::init(cx);
+    });
+    init_logger();
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".zed": {
+                "settings.json": r#"{
+                    "format_on_save": "on",
+                    "languages": {
+                        "C++": {
+                            "language_servers": ["clice", "!clangd"]
+                        }
+                    }
+                }"#,
+                "tasks.json": r#"[
+                    {"label": "build-project", "command": "echo", "args": ["ok"]}
+                ]"#
+            },
+            "main.cpp": "int main() { return 0; }\n"
+        }),
+    )
+    .await;
+
+    let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
+    let http_client = Arc::new(BlockedHttpClient);
+    let node_runtime = NodeRuntime::unavailable();
+    let languages = Arc::new(LanguageRegistry::test(server_cx.executor()));
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let headless = server_cx.new(|cx| {
+        HeadlessProject::new_with_scope(
+            crate::HeadlessAppState {
+                session: ssh_server_client,
+                fs: fs.clone(),
+                http_client,
+                node_runtime,
+                languages,
+                extension_host_proxy: proxy,
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            Some(crate::headless_project::BrowserWorkspaceConfig {
+                host_fs: fs.clone(),
+                desktop_extensions_dir: PathBuf::from(path!("/empty-extensions")),
+            }),
+            cx,
+        )
+    });
+
+    let ssh = RemoteClient::connect_mock(opts, cx).await;
+    let project = build_project(ssh, cx);
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open browser workspace");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+
+    server_cx.update(|cx| {
+        let location = SettingsLocation {
+            worktree_id,
+            path: rel_path(""),
+        };
+        let lang_settings = AllLanguageSettings::get(Some(location), cx);
+        let cpp_servers = lang_settings
+            .language(Some(location), Some(&language::LanguageName::new("C++")), cx)
+            .customized_language_servers(&[
+                LanguageServerName::new_static("clangd"),
+                LanguageServerName::new_static("clice"),
+            ]);
+        assert_eq!(
+            cpp_servers,
+            vec![LanguageServerName::new_static("clice")],
+            "browser workspace must not strip languages.C++.language_servers"
+        );
+        assert_eq!(
+            lang_settings.defaults.format_on_save,
+            language::language_settings::FormatOnSave::On
+        );
+    });
+
+    let tasks_task = headless.read_with(server_cx, |headless, cx| {
+        headless
+            .task_store
+            .read(cx)
+            .task_inventory()
+            .map(|inventory| {
+                inventory
+                    .read(cx)
+                    .list_tasks(None, None, Some(worktree_id), cx)
+            })
+    });
+    let task_labels: Vec<String> = match tasks_task {
+        Some(task) => task
+            .await
+            .into_iter()
+            .map(|(_, task)| task.label)
+            .collect(),
+        None => Vec::new(),
+    };
+    assert!(
+        task_labels.iter().any(|label| label == "build-project"),
+        "browser workspace must load project tasks.json, got {task_labels:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_browser_workspace_hot_reloads_user_settings_to_client(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::Project::init(cx);
+    });
+    init_logger();
+
+    let fs = FakeFs::new(server_cx.executor());
+    let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
+    let http_client = Arc::new(BlockedHttpClient);
+    let node_runtime = NodeRuntime::unavailable();
+    let languages = Arc::new(LanguageRegistry::test(server_cx.executor()));
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let _headless = server_cx.new(|cx| {
+        HeadlessProject::new_with_scope(
+            crate::HeadlessAppState {
+                session: ssh_server_client.clone(),
+                fs: fs.clone(),
+                http_client,
+                node_runtime,
+                languages,
+                extension_host_proxy: proxy,
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            Some(crate::headless_project::BrowserWorkspaceConfig {
+                host_fs: fs.clone(),
+                desktop_extensions_dir: PathBuf::from(path!("/empty-extensions")),
+            }),
+            cx,
+        )
+    });
+
+    let ssh = RemoteClient::connect_mock(opts, cx).await;
+    let _project = build_project(ssh, cx);
+
+    let (settings_tx, settings_rx) = futures::channel::mpsc::unbounded::<String>();
+    settings_tx
+        .unbounded_send(r#"{"tab_size": 2, "format_on_save": "on"}"#.to_owned())
+        .unwrap();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    server_cx.update(|cx| {
+        let errors = errors.clone();
+        crate::handle_browser_user_settings_file_changes(
+            ssh_server_client.clone(),
+            settings_rx,
+            gpui::Task::ready(()),
+            cx,
+            move |err, _| {
+                errors.lock().unwrap().push(err.map(|e| e.to_string()));
+            },
+        );
+    });
+    cx.run_until_parked();
+
+    // Update settings dynamically and confirm both Hub and client reflect the change.
+    settings_tx
+        .unbounded_send(r#"{"tab_size": 8, "format_on_save": "off"}"#.to_owned())
+        .unwrap();
+    cx.run_until_parked();
+
+    server_cx.update(|cx| {
+        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+    });
+    cx.update(|cx| {
+        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+    });
+
+    // Invalid JSON preserves previous valid setting and reports an error.
+    settings_tx
+        .unbounded_send("{ invalid json".to_owned())
+        .unwrap();
+    cx.run_until_parked();
+
+    server_cx.update(|cx| {
+        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+    });
+    cx.update(|cx| {
+        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+    });
+    assert!(
+        errors.lock().unwrap().last().is_some_and(Option::is_some),
+        "expected error notification for invalid settings JSON"
+    );
+}
+
+#[test]
+fn test_web_request_allows_format_buffers() {
+    use proto::envelope::Payload;
+
+    assert!(crate::web_request_allowed(&Payload::FormatBuffers(
+        proto::FormatBuffers {
+            project_id: 1,
+            buffer_ids: vec![1],
+            trigger: proto::FormatTrigger::Save as i32,
+            buffer_ranges: Vec::new(),
+        }
+    )));
+    assert!(crate::web_request_allowed(&Payload::FormatBuffers(
+        proto::FormatBuffers {
+            project_id: 1,
+            buffer_ids: vec![1],
+            trigger: proto::FormatTrigger::Manual as i32,
+            buffer_ranges: Vec::new(),
+        }
+    )));
+}

@@ -242,16 +242,14 @@ impl HeadlessProject {
             task_store
         });
         let settings_observer = cx.new(|cx| {
-            let mut observer = SettingsObserver::new_local(
+            let mut observer = SettingsObserver::new_local_with_global_fs(
                 fs.clone(),
+                host_fs.clone(),
                 worktree_store.clone(),
                 task_store.clone(),
-                !is_browser_workspace,
+                true,
                 cx,
             );
-            if is_browser_workspace {
-                observer.restrict_project_settings();
-            }
             observer.shared(REMOTE_SERVER_PROJECT_ID, session.clone(), cx);
             observer
         });

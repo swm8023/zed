@@ -132,19 +132,19 @@ Invoke `git-workflow` (`checkpoint`) for Task 2 files.
 - `SettingsObserver::new_remote` disables upstream `proto::UpdateUserSettings` pushing on `target_family = "wasm"` (or via explicit parameter) while retaining `handle_update_user_settings` to apply Hub pushes.
 - `server.rs` removes the `FormatTrigger::Save` empty-transaction interception and allows `Payload::FormatBuffers` in the browser workspace message allowlist.
 
-- [ ] **Step 1: Write failing tests for browser workspace settings alignment, hot-reload push, and `FormatBuffers` allowance**
+- [x] **Step 1: Write failing tests for browser workspace settings alignment, hot-reload push, and `FormatBuffers` allowance**
 
 Add tests in `crates/remote_server/src/remote_editing_tests.rs` (and `crates/remote_server/src/server.rs` unit tests) verifying:
 - `browser_workspace` loads full project `.zed/settings.json` including `languages`, `lsp`, `format_on_save`, and `tasks.json` without filtering;
 - `browser_workspace` global settings loader applies `set_user_settings` and pushes `proto::UpdateUserSettings` downstream on file change (and preserves previous settings + sends Toast on invalid JSON);
 - `browser_workspace` message filter allows `Payload::FormatBuffers` (both `Save` and `Manual`) instead of returning empty transaction or `Forbidden`.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `cargo test -p remote_server browser_workspace`
 Expected: FAIL (project settings restricted / `FormatBuffers` intercepted / settings not pushed via `UpdateUserSettings`).
 
-- [ ] **Step 3: Implement Hub settings alignment, hot-reload push, WASM non-reverse-overwrite, and `FormatBuffers` allowlist**
+- [x] **Step 3: Implement Hub settings alignment, hot-reload push, WASM non-reverse-overwrite, and `FormatBuffers` allowlist**
 
 1. In `crates/remote_server/src/server.rs`:
    - Pass `browser_workspace: bool` to `initialize_settings`:
@@ -155,17 +155,17 @@ Expected: FAIL (project settings restricted / `FormatBuffers` intercepted / sett
    - In `HeadlessProject::new_with_scope`: remove `if browser_workspace { observer.restrict_project_settings(); }`; pass `watch_global_configs = true` and `host_fs` for global `tasks.json`/`debug.json` watching (while keeping worktree settings on `workspace_fs`).
    - In `SettingsObserver::new_remote` (`crates/project/src/project_settings.rs`): under `#[cfg(not(target_family = "wasm"))]` keep upstream `UpdateUserSettings` observer for desktop SSH clients; on `#[cfg(target_family = "wasm")]` omit upstream `UpdateUserSettings` pushing so browser never overwrites Hub's user settings while still receiving Hub's `UpdateUserSettings` pushes via `handle_update_user_settings`.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `cargo test -p remote_server browser_workspace` and `cargo test -p remote_server`
 Expected: PASS.
 
-- [ ] **Step 5: Run `project` settings regression checks**
+- [x] **Step 5: Run `project` settings regression checks**
 
 Run: `cargo test -p project project_settings`
 Expected: PASS.
 
-- [ ] **Step 6: Git checkpoint**
+- [x] **Step 6: Git checkpoint**
 
 Invoke `git-workflow` (`checkpoint`) for Task 3 files.
 

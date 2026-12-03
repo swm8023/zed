@@ -770,6 +770,24 @@ impl SettingsObserver {
         watch_global_configs: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_local_with_global_fs(
+            fs.clone(),
+            fs,
+            worktree_store,
+            task_store,
+            watch_global_configs,
+            cx,
+        )
+    }
+
+    pub fn new_local_with_global_fs(
+        fs: Arc<dyn Fs>,
+        global_config_fs: Arc<dyn Fs>,
+        worktree_store: Entity<WorktreeStore>,
+        task_store: Entity<TaskStore>,
+        watch_global_configs: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.subscribe(&worktree_store, Self::on_worktree_store_event)
             .detach();
 
@@ -860,7 +878,7 @@ impl SettingsObserver {
             project_id: REMOTE_SERVER_PROJECT_ID,
             _global_task_config_watcher: if watch_global_configs {
                 Self::subscribe_to_global_task_file_changes(
-                    fs.clone(),
+                    global_config_fs.clone(),
                     paths::tasks_file().clone(),
                     cx,
                 )
@@ -869,7 +887,7 @@ impl SettingsObserver {
             },
             _global_debug_config_watcher: if watch_global_configs {
                 Self::subscribe_to_global_debug_scenarios_changes(
-                    fs.clone(),
+                    global_config_fs,
                     paths::debug_scenarios_file().clone(),
                     cx,
                 )
@@ -887,7 +905,11 @@ impl SettingsObserver {
         via_collab: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(not(target_family = "wasm"))]
         let mut user_settings_watcher = None;
+        #[cfg(target_family = "wasm")]
+        let user_settings_watcher = None;
+        #[cfg(not(target_family = "wasm"))]
         if cx.try_global::<SettingsStore>().is_some() {
             if let Some(upstream_client) = upstream_client {
                 let mut user_settings = None;
@@ -910,6 +932,8 @@ impl SettingsObserver {
                 }));
             }
         };
+        #[cfg(target_family = "wasm")]
+        let _ = upstream_client;
 
         Self {
             worktree_store,
