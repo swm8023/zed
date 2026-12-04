@@ -1020,7 +1020,8 @@ pub(crate) fn render_buffer_header(
                             .as_deref()
                             .map_or_else(|| worktree.absolutize(relative_path), Path::to_path_buf)
                     });
-                    let has_relative_path = worktree.root_entry().is_some_and(Entry::is_dir);
+                    let has_relative_path = worktree.uses_remote_directory_pages()
+                        || worktree.root_entry().is_some_and(Entry::is_dir);
 
                     let parent_abs_path = abs_path
                         .as_ref()
@@ -1030,9 +1031,9 @@ pub(crate) fn render_buffer_header(
                         .map(ToOwned::to_owned);
 
                     let visible_in_project_panel = relative_path.is_some() && worktree.is_visible();
-                    let reveal_in_project_panel = entry_for_path
-                        .filter(|_| visible_in_project_panel)
-                        .map(|entry| entry.id);
+                    let reveal_in_project_panel = visible_in_project_panel
+                        && (entry_for_path.is_some() || worktree.uses_remote_directory_pages());
+                    let project_path = project::ProjectPath::from_file(file.as_ref(), cx);
                     menu = menu
                         .when_some(abs_path, |menu, abs_path| {
                             menu.entry(
@@ -1057,17 +1058,17 @@ pub(crate) fn render_buffer_header(
                             )
                         })
                         .when(
-                            reveal_in_project_panel.is_some() || parent_abs_path.is_some(),
+                            reveal_in_project_panel || parent_abs_path.is_some(),
                             |menu| menu.separator(),
                         )
-                        .when_some(reveal_in_project_panel, |menu, entry_id| {
+                        .when(reveal_in_project_panel, |menu| {
                             menu.entry(
                                 "Reveal In Project Panel",
                                 Some(Box::new(RevealInProjectPanel::default())),
                                 window.handler_for(&editor, move |editor, _, cx| {
                                     if let Some(project) = &mut editor.project {
-                                        project.update(cx, |_, cx| {
-                                            cx.emit(project::Event::RevealInProjectPanel(entry_id))
+                                        project.update(cx, |project, cx| {
+                                            project.reveal_path_in_project_panel(&project_path, cx);
                                         });
                                     }
                                 }),

@@ -1312,7 +1312,8 @@ impl Worktree {
             Worktree::Local(this) => this.expand_entry(entry_id, cx),
             Worktree::Remote(this) => {
                 if this.directory_pages.is_some() {
-                    let path = this.entry_for_id(entry_id)?.path.clone();
+                    let entry = this.entry_for_id(entry_id).filter(|entry| entry.is_dir())?;
+                    let path = entry.path.clone();
                     return Some(this.load_directory_page(path, false, cx));
                 }
                 let response = this.client.request(proto::ExpandProjectEntry {

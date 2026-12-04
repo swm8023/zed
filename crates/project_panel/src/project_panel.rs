@@ -183,6 +183,7 @@ pub struct ProjectPanel {
     browser_directories_initialized: HashSet<WorktreeId>,
     browser_directories_restoring: HashSet<WorktreeId>,
     browser_recursive_expansion: HashMap<WorktreeId, HashMap<Arc<RelPath>, bool>>,
+    remote_reveal_task: Task<()>,
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     state: State,
@@ -761,7 +762,14 @@ impl ProjectPanel {
                 window,
                 |this, project, event, window, cx| match event {
                     project::Event::ActiveEntryChanged(Some(entry_id)) => {
-                        if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
+                        if ProjectPanelSettings::get_global(cx).auto_reveal_entries
+                            && !project
+                                .read(cx)
+                                .worktree_for_entry(*entry_id, cx)
+                                .is_some_and(|worktree| {
+                                    worktree.read(cx).uses_remote_directory_pages()
+                                })
+                        {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
                         }
@@ -779,16 +787,25 @@ impl ProjectPanel {
                             this.marked_entries.clear();
                         }
                     }
+                    project::Event::ActivePagedPathChanged(path) => {
+                        if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
+                            this.reveal_remote_project_path(path.clone(), true, window, cx);
+                        }
+                    }
                     project::Event::RevealInProjectPanel(entry_id) => {
-                        if let Some(()) = this
+                        let path = project.read(cx).path_for_entry(*entry_id, cx);
+                        if path.is_some_and(|path| {
+                            this.reveal_remote_project_path(path, false, window, cx)
+                        }) || this
                             .reveal_entry(project.clone(), *entry_id, false, window, cx)
                             .log_err()
+                            .is_some()
                         {
                             cx.emit(PanelEvent::Activate);
                         }
                     }
                     project::Event::RevealInProjectPanelPath(path) => {
-                        this.reveal_remote_project_path(path.clone(), window, cx);
+                        this.reveal_remote_project_path(path.clone(), false, window, cx);
                         cx.emit(PanelEvent::Activate);
                     }
                     project::Event::ActivateProjectPanel => {
@@ -941,6 +958,7 @@ impl ProjectPanel {
                 browser_directories_initialized: Default::default(),
                 browser_directories_restoring: Default::default(),
                 browser_recursive_expansion: Default::default(),
+                remote_reveal_task: Task::ready(()),
                 state: State {
                     max_width_item_index: None,
                     edit_state: None,
@@ -5227,14 +5245,13 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) {
         self.project.update(cx, |project, cx| {
-            if let Some((worktree, expanded_dir_ids)) = project
-                .worktree_for_id(worktree_id, cx)
-                .zip(self.state.expanded_dir_ids.get_mut(&worktree_id))
-            {
+            if let Some(worktree) = project.worktree_for_id(worktree_id, cx) {
                 project.expand_entry(worktree_id, entry_id, cx);
                 let worktree = worktree.read(cx);
 
                 if let Some(mut entry) = worktree.entry_for_id(entry_id) {
+                    let expanded_dir_ids =
+                        self.state.expanded_dir_ids.entry(worktree_id).or_default();
                     loop {
                         if entry.is_dir()
                             && let Err(ix) = expanded_dir_ids.binary_search(&entry.id)
@@ -7530,39 +7547,52 @@ impl ProjectPanel {
     fn reveal_remote_project_path(
         &mut self,
         path: ProjectPath,
+        skip_ignored: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(worktree) = self.project.read(cx).worktree_for_id(path.worktree_id, cx) else {
-            return;
+            return false;
         };
-        let Some(task) = worktree.update(cx, |worktree, cx| {
-            worktree.load_project_path_entries(path.path.clone(), cx)
-        }) else {
-            return;
-        };
-        cx.spawn_in(window, async move |panel, cx| {
-            let selected = task.await?;
-            worktree.update(cx, |worktree, cx| {
-                let ancestors: Vec<_> = path
-                    .path
+        let tree = worktree.read(cx);
+        if !tree.is_visible() || !tree.uses_remote_directory_pages() {
+            return false;
+        }
+        let task = worktree.update(cx, |worktree, cx| {
+            let entry = worktree.entry_for_path(&path.path).filter(|_| {
+                path.path
                     .ancestors()
                     .skip(1)
-                    .filter_map(|path| worktree.entry_for_path(path))
-                    .map(|entry| entry.id)
-                    .collect();
-                for id in ancestors {
-                    if let Some(page) = worktree.expand_entry(id, cx) {
-                        page.detach_and_log_err(cx);
-                    }
-                }
+                    .all(|path| worktree.entry_for_path(path).is_some())
             });
-            panel.update_in(cx, |panel, window, cx| {
-                panel.reveal_entry(panel.project.clone(), selected, false, window, cx)
-            })??;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+            if let Some(entry) = entry {
+                Some(Task::ready(Ok(entry.id)))
+            } else {
+                worktree.load_project_path_entries(path.path.clone(), cx)
+            }
+        });
+        let Some(task) = task else {
+            return false;
+        };
+        self.remote_reveal_task = cx.spawn_in(window, async move |panel, cx| {
+            let Some(selected) = task.await.log_err() else {
+                return;
+            };
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    if skip_ignored
+                        && (!ProjectPanelSettings::get_global(cx).auto_reveal_entries
+                            || panel.project.read(cx).active_path() != Some(&path))
+                    {
+                        return;
+                    }
+                    panel
+                        .reveal_entry(panel.project.clone(), selected, skip_ignored, window, cx)
+                        .log_err();
+                })
+                .log_err();
+        });
+        true
     }
 
     fn reveal_entry(
@@ -7577,11 +7607,10 @@ impl ProjectPanel {
             .read(cx)
             .worktree_for_entry(entry_id, cx)
             .context("can't reveal a non-existent entry in the project panel")?;
-        let worktree = worktree.read(cx);
-        let worktree_id = worktree.id();
-        let is_ignored = worktree
-            .entry_for_id(entry_id)
-            .is_none_or(|entry| entry.is_ignored && !entry.is_always_included);
+        let tree = worktree.read(cx);
+        let worktree_id = tree.id();
+        let entry = tree.entry_for_id(entry_id);
+        let is_ignored = entry.is_none_or(|entry| entry.is_ignored && !entry.is_always_included);
         if skip_ignored && is_ignored {
             if self.index_for_entry(entry_id, worktree_id).is_none() {
                 anyhow::bail!("can't reveal an ignored entry in the project panel");
@@ -7610,13 +7639,35 @@ impl ProjectPanel {
             return Ok(());
         }
 
+        if tree.uses_remote_directory_pages()
+            && self.index_for_entry(entry_id, worktree_id).is_none()
+            && let Some(entry) = entry
+        {
+            let ancestors: Vec<_> = entry
+                .path
+                .ancestors()
+                .skip(1)
+                .filter_map(|path| tree.entry_for_path(path))
+                .map(|entry| entry.id)
+                .collect();
+            worktree.update(cx, |worktree, cx| {
+                for id in ancestors {
+                    if let Some(task) = worktree.expand_entry(id, cx) {
+                        task.detach_and_log_err(cx);
+                    }
+                }
+            });
+        }
         self.expand_entry(worktree_id, entry_id, cx);
-        self.update_visible_entries(Some((worktree_id, entry_id)), false, true, window, cx);
-        self.marked_entries.clear();
-        self.marked_entries.push(SelectedEntry {
+        let selection = SelectedEntry {
             worktree_id,
             entry_id,
-        });
+        };
+        // Directory-page updates can replace the pending visible-entry rebuild.
+        self.selection = Some(selection);
+        self.marked_entries.clear();
+        self.marked_entries.push(selection);
+        self.update_visible_entries(None, false, true, window, cx);
         cx.notify();
         Ok(())
     }

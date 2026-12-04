@@ -3206,6 +3206,9 @@ impl Pane {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
+                let project_path = (item_handle.buffer_kind(cx) == ItemBufferKind::Singleton)
+                    .then(|| item_handle.project_path(cx))
+                    .flatten();
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
                         save_intent: None,
@@ -3365,26 +3368,26 @@ impl Pane {
                             );
                         }
 
-                        if let Some(entry) = single_entry_to_resolve {
-                            let project_path = pane
+                        let worktree = project_path.as_ref().and_then(|project_path| {
+                            pane.read(cx)
+                                .project
+                                .upgrade()?
                                 .read(cx)
-                                .item_for_entry(entry, cx)
-                                .and_then(|item| item.project_path(cx));
-                            let worktree = project_path.as_ref().and_then(|project_path| {
-                                pane.read(cx)
-                                    .project
-                                    .upgrade()?
-                                    .read(cx)
-                                    .worktree_for_id(project_path.worktree_id, cx)
-                            });
+                                .worktree_for_id(project_path.worktree_id, cx)
+                        });
+                        if single_entry_to_resolve.is_some()
+                            || worktree.as_ref().is_some_and(|worktree| {
+                                worktree.read(cx).uses_remote_directory_pages()
+                            })
+                        {
                             let has_relative_path = worktree.as_ref().is_some_and(|worktree| {
-                                worktree
-                                    .read(cx)
-                                    .root_entry()
-                                    .is_some_and(|entry| entry.is_dir())
+                                let worktree = worktree.read(cx);
+                                worktree.uses_remote_directory_pages()
+                                    || worktree.root_entry().is_some_and(|entry| entry.is_dir())
                             });
 
-                            let entry_abs_path = pane.read(cx).entry_abs_path(entry, cx);
+                            let entry_abs_path = single_entry_to_resolve
+                                .and_then(|entry| pane.read(cx).entry_abs_path(entry, cx));
                             let reveal_path = entry_abs_path.clone();
                             let parent_abs_path = entry_abs_path
                                 .as_deref()
@@ -3415,8 +3418,6 @@ impl Pane {
                                 .project
                                 .upgrade()
                                 .is_some_and(|project| project.read(cx).is_remote());
-
-                            let entry_id = entry.to_proto();
 
                             menu = menu
                                 .separator()
@@ -3519,13 +3520,14 @@ impl Pane {
                                         "Reveal In Project Panel",
                                         Some(Box::new(RevealInProjectPanel::default())),
                                         window.handler_for(&pane, move |pane, _, cx| {
-                                            pane.project
-                                                .update(cx, |_, cx| {
-                                                    cx.emit(project::Event::RevealInProjectPanel(
-                                                        ProjectEntryId::from_proto(entry_id),
-                                                    ))
-                                                })
-                                                .ok();
+                                            if let Some(path) = &project_path {
+                                                pane.project
+                                                    .update(cx, |project, cx| {
+                                                        project
+                                                            .reveal_path_in_project_panel(path, cx);
+                                                    })
+                                                    .ok();
+                                            }
                                         }),
                                     )
                                 })
@@ -4659,20 +4661,12 @@ impl Render for Pane {
 
                     pane.project
                         .update(cx, |project, cx| {
-                            if cfg!(target_family = "wasm")
-                                && entry_id.is_none()
-                                && project.remote_client().is_some()
+                            if entry_id.is_none()
                                 && let Some(path) = &active_project_path
+                                && project.reveal_path_in_project_panel(path, cx)
                             {
-                                return cx
-                                    .emit(project::Event::RevealInProjectPanelPath(path.clone()));
+                                return;
                             }
-                            let entry_id = entry_id.or_else(|| {
-                                active_project_path
-                                    .as_ref()
-                                    .and_then(|path| project.entry_for_path(path, cx))
-                                    .map(|entry| entry.id)
-                            });
                             if let Some(entry_id) = entry_id
                                 && project
                                     .worktree_for_entry(entry_id, cx)

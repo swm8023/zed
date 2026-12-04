@@ -215,6 +215,7 @@ pub enum ProjectHost<'a> {
 /// Can be either local (for the project opened on the same host) or remote.(for collab projects, browsed by multiple remote users).
 pub struct Project {
     active_entry: Option<ProjectEntryId>,
+    active_path: Option<ProjectPath>,
     languages: Arc<LanguageRegistry>,
     dap_store: Entity<DapStore>,
 
@@ -340,6 +341,7 @@ pub enum Event {
     LanguageServerShowDocument(LanguageServerShowDocumentRequest),
     LanguageNotFound(Entity<Buffer>),
     ActiveEntryChanged(Option<ProjectEntryId>),
+    ActivePagedPathChanged(ProjectPath),
     ActivateProjectPanel,
     WorktreeAdded(WorktreeId),
     WorktreeOrderChanged,
@@ -1340,6 +1342,7 @@ impl Project {
                 git_store,
                 _subscriptions: vec![cx.on_release(Self::release)],
                 active_entry: None,
+                active_path: None,
                 snippets,
                 languages,
                 task_store,
@@ -1561,6 +1564,7 @@ impl Project {
                     }),
                 ],
                 active_entry: None,
+                active_path: None,
                 snippets,
                 languages,
                 task_store,
@@ -2419,9 +2423,14 @@ impl Project {
         worktree_id: WorktreeId,
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Result<()>>> {
-        let worktree = self.worktree_for_id(worktree_id, cx)?;
-        worktree.update(cx, |worktree, cx| worktree.expand_entry(entry_id, cx))
+    ) {
+        if let Some(worktree) = self.worktree_for_id(worktree_id, cx) {
+            worktree.update(cx, |worktree, cx| {
+                if let Some(task) = worktree.expand_entry(entry_id, cx) {
+                    task.detach_and_log_err(cx);
+                }
+            });
+        }
     }
 
     pub fn expand_all_for_entry(
@@ -4805,12 +4814,11 @@ impl Project {
         });
     }
 
-    pub fn set_active_path(&mut self, entry: Option<ProjectPath>, cx: &mut Context<Self>) {
-        let new_active_entry = entry.and_then(|project_path| {
-            let worktree = self.worktree_for_id(project_path.worktree_id, cx)?;
-            let entry = worktree.read(cx).entry_for_path(&project_path.path)?;
-            Some(entry.id)
-        });
+    pub fn set_active_path(&mut self, path: Option<ProjectPath>, cx: &mut Context<Self>) {
+        let new_active_entry = path
+            .as_ref()
+            .and_then(|path| self.entry_for_path(path, cx))
+            .map(|entry| entry.id);
         if new_active_entry != self.active_entry {
             self.active_entry = new_active_entry;
             self.lsp_store.update(cx, |lsp_store, _| {
@@ -4818,6 +4826,39 @@ impl Project {
             });
             cx.emit(Event::ActiveEntryChanged(new_active_entry));
         }
+        if self.active_path != path {
+            self.active_path = path;
+            if let Some(path) = &self.active_path
+                && self
+                    .worktree_for_id(path.worktree_id, cx)
+                    .is_some_and(|worktree| worktree.read(cx).uses_remote_directory_pages())
+            {
+                cx.emit(Event::ActivePagedPathChanged(path.clone()));
+            }
+        }
+    }
+
+    pub fn active_path(&self) -> Option<&ProjectPath> {
+        self.active_path.as_ref()
+    }
+
+    pub fn reveal_path_in_project_panel(&self, path: &ProjectPath, cx: &mut Context<Self>) -> bool {
+        let Some(worktree) = self.worktree_for_id(path.worktree_id, cx) else {
+            return false;
+        };
+        let worktree = worktree.read(cx);
+        if !worktree.is_visible() {
+            return false;
+        }
+        let event = if worktree.uses_remote_directory_pages() {
+            Event::RevealInProjectPanelPath(path.clone())
+        } else if let Some(entry) = worktree.entry_for_path(&path.path) {
+            Event::RevealInProjectPanel(entry.id)
+        } else {
+            return false;
+        };
+        cx.emit(event);
+        true
     }
 
     pub fn language_servers_running_disk_based_diagnostics<'a>(

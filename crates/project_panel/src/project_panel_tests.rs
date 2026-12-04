@@ -33,6 +33,13 @@ use workspace::{
 #[gpui::test]
 async fn test_visible_list(cx: &mut gpui::TestAppContext) {
     init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_hidden = Some(false);
+            });
+        });
+    });
 
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
@@ -6577,10 +6584,9 @@ async fn test_autoreveal_and_gitignored_files(cx: &mut gpui::TestAppContext) {
             store.update_user_settings(cx, |settings| {
                 settings.project.worktree.file_scan_exclusions =
                     Some(SplicingVec::from(Vec::new()));
-                settings
-                    .project_panel
-                    .get_or_insert_default()
-                    .auto_reveal_entries = Some(false);
+                let panel = settings.project_panel.get_or_insert_default();
+                panel.auto_reveal_entries = Some(false);
+                panel.hide_hidden = Some(false);
             });
         })
     });
@@ -7006,10 +7012,9 @@ async fn test_explicit_reveal(cx: &mut gpui::TestAppContext) {
             store.update_user_settings(cx, |settings| {
                 settings.project.worktree.file_scan_exclusions =
                     Some(SplicingVec::from(Vec::new()));
-                settings
-                    .project_panel
-                    .get_or_insert_default()
-                    .auto_reveal_entries = Some(false)
+                let panel = settings.project_panel.get_or_insert_default();
+                panel.auto_reveal_entries = Some(false);
+                panel.hide_hidden = Some(false);
             });
         })
     });
@@ -7130,8 +7135,13 @@ async fn test_explicit_reveal(cx: &mut gpui::TestAppContext) {
     }
 
     panel.update(cx, |panel, cx| {
-        panel.project.update(cx, |_, cx| {
-            cx.emit(project::Event::RevealInProjectPanel(dir_1_file))
+        panel.project.update(cx, |project, cx| {
+            let worktree_id = project.worktree_id_for_entry(dir_1_file, cx).unwrap();
+            cx.emit(project::Event::RevealInProjectPanel(dir_1_file));
+            cx.emit(project::Event::WorktreeUpdatedEntries(
+                worktree_id,
+                Default::default(),
+            ));
         })
     });
     cx.run_until_parked();

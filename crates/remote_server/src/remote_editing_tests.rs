@@ -800,7 +800,12 @@ async fn test_read_project_directory_pages_and_versions(
     let mut project_files = serde_json::Map::new();
     project_files.insert(
         "nested".into(),
-        json!({ "deep.rs": "nested", ".zed": { "settings.json": r#"{"tab_size": 8}"# } }),
+        json!({
+            "subdir": { "deep.rs": "nested" },
+            "deep.rs": "nested",
+            "sibling.rs": "sibling",
+            ".zed": { "settings.json": r#"{"tab_size": 8}"# },
+        }),
     );
     for number in 0..260 {
         project_files.insert(format!("file{number}.rs"), json!("content"));
@@ -843,20 +848,48 @@ async fn test_read_project_directory_pages_and_versions(
         })
     };
     assert!(!has_nested_settings(cx));
+    let deep_path = ProjectPath {
+        worktree_id: project::WorktreeId::from_proto(worktree_id),
+        path: rel_path("nested/subdir/deep.rs").into(),
+    };
     let directory_id = worktree.read_with(cx, |worktree, _| {
         assert!(worktree.entry_for_path(rel_path("file2.rs")).is_some());
         assert!(worktree.entry_for_path(rel_path("file259.rs")).is_none());
-        assert!(
-            worktree
-                .entry_for_path(rel_path("nested/deep.rs"))
-                .is_none()
-        );
+        assert!(worktree.entry_for_path(&deep_path.path).is_none());
+        assert!(worktree.entry_for_path(rel_path("nested/subdir")).is_none());
         worktree.entry_for_path(rel_path("nested")).unwrap().id
     });
+    let automatic_reveals = Arc::new(AtomicUsize::new(0));
+    let explicit_reveals = Arc::new(AtomicUsize::new(0));
+    let _reveal_subscription = cx.update(|cx| {
+        let deep_path = deep_path.clone();
+        let automatic_reveals = automatic_reveals.clone();
+        let explicit_reveals = explicit_reveals.clone();
+        cx.subscribe(&project, move |_, event, _| match event {
+            project::Event::ActivePagedPathChanged(path) => {
+                assert_eq!(path, &deep_path);
+                automatic_reveals.fetch_add(1, Ordering::Relaxed);
+            }
+            project::Event::RevealInProjectPanelPath(path) => {
+                assert_eq!(path, &deep_path);
+                explicit_reveals.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        })
+    });
+    project.update(cx, |project, cx| {
+        project.set_active_path(Some(deep_path.clone()), cx);
+        project.set_active_path(Some(deep_path.clone()), cx);
+        assert!(project.active_entry().is_none());
+        assert!(project.reveal_path_in_project_panel(&deep_path, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(automatic_reveals.load(Ordering::Relaxed), 1);
+    assert_eq!(explicit_reveals.load(Ordering::Relaxed), 1);
     let revealed = worktree
         .update(cx, |worktree, cx| {
             worktree
-                .load_project_path_entries(rel_path("nested/deep.rs").into(), cx)
+                .load_project_path_entries(deep_path.path.clone(), cx)
                 .unwrap()
         })
         .await
@@ -864,21 +897,59 @@ async fn test_read_project_directory_pages_and_versions(
     worktree.read_with(cx, |worktree, _| {
         assert_eq!(
             worktree.entry_for_id(revealed).unwrap().path.as_unix_str(),
-            "nested/deep.rs"
+            "nested/subdir/deep.rs"
+        );
+        assert!(worktree.entry_for_path(rel_path("nested/subdir")).is_some());
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/sibling.rs"))
+                .is_none()
         );
     });
-    worktree
-        .update(cx, |worktree, cx| {
-            worktree.expand_entry(directory_id, cx).unwrap()
-        })
-        .await
-        .unwrap();
+    project.update(cx, |project, cx| {
+        project.expand_entry(
+            project::WorktreeId::from_proto(worktree_id),
+            directory_id,
+            cx,
+        );
+    });
     cx.run_until_parked();
     assert!(has_nested_settings(cx));
     worktree.read_with(cx, |worktree, _| {
+        assert!(worktree.entry_for_path(&deep_path.path).is_some());
         assert!(
             worktree
-                .entry_for_path(rel_path("nested/deep.rs"))
+                .entry_for_path(rel_path("nested/sibling.rs"))
+                .is_some()
+        );
+    });
+
+    worktree.update(cx, |worktree, _| {
+        worktree.pause_directory_pages(rel_path("nested"))
+    });
+    cx.run_until_parked();
+    fs.insert_file(path!("/project/nested/reopened.rs"), b"new".to_vec())
+        .await;
+    cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/reopened.rs"))
+                .is_none()
+        );
+    });
+    project.update(cx, |project, cx| {
+        project.expand_entry(
+            project::WorktreeId::from_proto(worktree_id),
+            directory_id,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/reopened.rs"))
                 .is_some()
         );
     });
