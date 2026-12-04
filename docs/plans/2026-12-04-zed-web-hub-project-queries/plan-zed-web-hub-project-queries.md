@@ -18,10 +18,10 @@
 
 **文件** `crates/workspace/src/workspace.rs`、`crates/workspace/src/persistence.rs`。
 
-- [ ] 在现有工作区测试中验证新增文件和删除无历史的文件不会排队持久化，删除最近路径仍会排队并从数据库移除。
-- [ ] 用 `cargo test -p workspace test_worktree_updates_only_persist_changed_history --lib` 确认现有无关更新会排队。
-- [ ] 让 `remove_deleted_navigation_history` 报告持久化状态是否变化，并让目录更新事件只在状态变化时排队。保持编辑器状态、退场及关闭事件原有写入路径。
-- [ ] 重跑新增测试、现有工作区历史持久化测试，并做范围限定的 Git checkpoint。
+- [x] 在现有工作区测试中验证新增文件和删除无历史的文件不会排队持久化，删除最近路径仍会排队并从数据库移除。
+- [x] 用 `cargo test -p workspace test_worktree_updates_only_persist_changed_history --lib` 确认现有无关更新会排队。基线在 `_schedule_serialize_workspace.is_none()` 处按预期失败。
+- [x] 让 `remove_deleted_navigation_history` 报告持久化状态是否变化，并让目录更新事件只在状态变化时排队。保持编辑器状态、退场及关闭事件原有写入路径。
+- [x] 重跑新增测试和现有工作区历史测试，11 项通过。此工作单元单独提交。
 
 ## 2. 在 Hub 提供按需工作树
 
@@ -33,6 +33,8 @@
 - [ ] 验证分页、外部修改、跨目录移动、缓存命中、过期游标、配置继承和项目切换。运行 `cargo test -p worktree --lib`、`cargo test -p remote_server --lib` 和 Web 目标检查，再 checkpoint。
 
 ## 3. 在 Hub 做文件名匹配
+
+在逐步收窄目录同步之前先交付这项查询能力，使按名打开文件始终有可验证的路径。
 
 **文件** `crates/file_finder/src/file_finder.rs`、`crates/project/src/project.rs`、`crates/project/src/project_search.rs`、`crates/remote_server/src/headless_project.rs`、`crates/proto/proto/zed.proto`。
 

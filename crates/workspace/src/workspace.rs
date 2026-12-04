@@ -1865,9 +1865,12 @@ impl Workspace {
                     }
                 }
                 project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
-                    this.remove_deleted_navigation_history(*worktree_id, changes, cx);
+                    let history_changed =
+                        this.remove_deleted_navigation_history(*worktree_id, changes, cx);
                     this.update_window_title(window, cx);
-                    this.serialize_workspace(window, cx);
+                    if history_changed {
+                        this.serialize_workspace(window, cx);
+                    }
                 }
 
                 project::Event::EntryRenamed {
@@ -3177,10 +3180,10 @@ impl Workspace {
         worktree_id: WorktreeId,
         changes: &UpdatedEntriesSet,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let project = self.project.read(cx);
         let Some(worktree) = project.worktree_for_id(worktree_id, cx) else {
-            return;
+            return false;
         };
         let worktree = worktree.read(cx);
         let removed_paths = changes
@@ -3193,7 +3196,7 @@ impl Workspace {
             .map(|(path, _, _)| path.clone())
             .collect::<HashSet<_>>();
         if removed_paths.is_empty() {
-            return;
+            return false;
         }
 
         let (paths, absolute_paths): (HashSet<_>, HashSet<_>) =
@@ -3219,7 +3222,7 @@ impl Workspace {
                 .unzip();
 
         if paths.is_empty() {
-            return;
+            return false;
         }
         self.persisted_recent_navigation_history
             .retain(|path| !absolute_paths.contains(path));
@@ -3236,6 +3239,7 @@ impl Workspace {
             self.last_active_project_path = None;
         }
         cx.notify();
+        true
     }
 
     fn rename_persisted_navigation_history_paths(
@@ -19495,6 +19499,67 @@ mod tests {
         });
 
         assert_eq!(history, vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+    }
+
+    #[gpui::test]
+    async fn test_worktree_updates_only_persist_changed_history(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "recent.rs": "", "unopened.rs": "" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let database = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = database.next_id().await.unwrap();
+        let recent_path = PathBuf::from(path!("/project/recent.rs"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_database_id(workspace_id);
+            workspace.persisted_recent_navigation_history = vec![recent_path.clone()];
+            workspace.serialize_workspace(window, cx);
+        });
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        assert_eq!(
+            database
+                .workspace_for_id(workspace_id)
+                .unwrap()
+                .recent_navigation_history,
+            vec![recent_path.clone()]
+        );
+
+        fs.insert_file(path!("/project/new.rs"), Vec::new()).await;
+        fs.remove_file(
+            Path::new(path!("/project/unopened.rs")),
+            RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace._schedule_serialize_workspace.is_none()
+        }));
+
+        fs.remove_file(&recent_path, RemoveOptions::default())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace._schedule_serialize_workspace.is_some()
+        }));
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        assert!(
+            database
+                .workspace_for_id(workspace_id)
+                .unwrap()
+                .recent_navigation_history
+                .is_empty()
+        );
     }
 
     #[gpui::test]
