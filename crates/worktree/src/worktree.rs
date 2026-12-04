@@ -7732,6 +7732,9 @@ async fn discover_root_repo_metadata(
 }
 
 async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<Path>, Arc<Path>) {
+    if let Some(paths) = fs.git_repository_dirs(dot_git_abs_path) {
+        return paths;
+    }
     let mut repository_dir_abs_path = dot_git_abs_path.clone();
     let mut common_dir_abs_path = dot_git_abs_path.clone();
 

@@ -34,7 +34,8 @@ fn web_git_reads_a_checkout_and_linked_worktree() -> Result<()> {
             "worktree",
             "add",
             "--quiet",
-            "--detach",
+            "-b",
+            "linked-branch",
             linked.to_str().context("UTF-8 worktree")?,
             "HEAD",
         ],
@@ -113,6 +114,8 @@ struct WebServer {
 
 impl WebServer {
     fn open(worktree: &Path, fixture_dir: &Path) -> Result<Self> {
+        let temp_dir = fixture_dir.join("server-temp");
+        std::fs::create_dir_all(&temp_dir)?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_code-server"))
             .arg("web")
             .arg("--workspace-root")
@@ -124,6 +127,9 @@ impl WebServer {
             )
             .env("GIT_CONFIG_SYSTEM", fixture_dir.join("system.gitconfig"))
             .env("GIT_CONFIG_GLOBAL", fixture_dir.join("global.gitconfig"))
+            .env("TEMP", &temp_dir)
+            .env("TMP", &temp_dir)
+            .env("TMPDIR", temp_dir)
             .env_remove("GIT_CONFIG_NOSYSTEM")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_CONFIG_PARAMETERS")
@@ -200,21 +206,49 @@ async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str)
             project_id,
             path: worktree.to_str().context("UTF-8 checkout")?.to_owned(),
             visible: true,
-            directory_pages: false,
+            directory_pages: true,
         }))
         .await?;
     let Payload::AddWorktreeResponse(opened_worktree) = response else {
         bail!("Expected an opened worktree, got {response:?}");
     };
+    let expected_branch = git(worktree, &["symbolic-ref", "HEAD"])?;
+    let expected_common_dir = git(worktree, &["rev-parse", "--git-common-dir"])?;
+    let expected_common_dir = worktree.join(expected_common_dir).canonicalize()?;
+    let common_dir = opened_worktree
+        .root_repo_common_dir
+        .as_deref()
+        .context("Expected real Git metadata for the opened worktree")?;
+    assert_eq!(Path::new(common_dir).canonicalize()?, expected_common_dir);
+    assert_eq!(
+        opened_worktree.root_repo_is_linked_worktree,
+        expected_branch == "refs/heads/linked-branch",
+    );
+    server
+        .send(Envelope {
+            payload: Some(Payload::SetBrowserProjectView(
+                proto::SetBrowserProjectView {
+                    project_id,
+                    git: Some(true),
+                    diagnostics: None,
+                },
+            )),
+            ..Default::default()
+        })
+        .await?;
+    let crlf_status = git(
+        worktree,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "status",
+            "--porcelain",
+            "--",
+            "clean-crlf.txt",
+        ],
+    )?;
     let repository_id = loop {
         if let Some(Payload::UpdateRepository(update)) = server.read().await?.payload {
-            assert!(
-                !update
-                    .updated_statuses
-                    .iter()
-                    .any(|status| status.repo_path == "clean-crlf.txt"),
-                "A file with only inherited CRLF conversion was reported as changed in {worktree:?}"
-            );
             let Some(tracked) = update
                 .updated_statuses
                 .iter()
@@ -222,8 +256,23 @@ async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str)
             else {
                 continue;
             };
+            assert_eq!(
+                update
+                    .updated_statuses
+                    .iter()
+                    .any(|status| status.repo_path == "clean-crlf.txt"),
+                !crlf_status.is_empty(),
+                "Zed Web and native Git disagree about line endings in {worktree:?}"
+            );
             assert_eq!(tracked.unstaged_diff_stat_added, Some(1));
             assert_eq!(tracked.unstaged_diff_stat_deleted, Some(1));
+            assert_eq!(
+                update
+                    .branch_summary
+                    .as_ref()
+                    .map(|branch| branch.ref_name.as_str()),
+                Some(expected_branch.as_str()),
+            );
             assert_eq!(
                 update
                     .head_commit_details
@@ -249,6 +298,17 @@ async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str)
         bail!("Expected commit history, got {response:?}");
     };
     assert!(graph.commits.iter().any(|commit| commit.sha == head));
+    assert!(
+        !std::fs::read_dir(fixture_dir.join("server-temp"))?.any(|entry| {
+            entry.is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("zed-web-git-")
+            })
+        }),
+        "Git queries created a private working copy"
+    );
 
     match server
         .request(Payload::GetCommitData(proto::GetCommitData {
@@ -355,6 +415,23 @@ async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str)
                 .updated_statuses
                 .iter()
                 .any(|status| status.repo_path == "new.txt")
+        {
+            break;
+        }
+    }
+
+    let next_branch = format!(
+        "{}-updated",
+        expected_branch.trim_start_matches("refs/heads/")
+    );
+    git(worktree, &["switch", "-c", &next_branch])?;
+    let next_ref = format!("refs/heads/{next_branch}");
+    loop {
+        if let Some(Payload::UpdateRepository(update)) = server.read().await?.payload
+            && update.id == repository_id
+            && update
+                .branch_summary
+                .is_some_and(|branch| branch.ref_name == next_ref)
         {
             break;
         }

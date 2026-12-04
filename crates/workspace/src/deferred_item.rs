@@ -130,19 +130,22 @@ impl EventEmitter<()> for DeferredItem {}
 impl Item for DeferredItem {
     type Event = ();
 
-    fn tab_content_text(&self, detail: usize, _: &App) -> SharedString {
-        let mut start = self.absolute_path.as_path();
-        for _ in 0..=detail {
-            if let Some(parent) = start.parent() {
-                start = parent;
-            }
+    fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
+        let project = self.project.read(cx);
+        if let Some(path) = self.path.path.last_n_components(detail.saturating_add(1)) {
+            return path.display(project.path_style(cx)).into_owned().into();
         }
-        self.absolute_path
-            .strip_prefix(start)
-            .unwrap_or(&self.absolute_path)
-            .to_string_lossy()
-            .into_owned()
-            .into()
+
+        if let Some(worktree) = project.worktree_for_id(self.path.worktree_id, cx) {
+            return worktree
+                .read(cx)
+                .full_path(&self.path.path)
+                .to_string_lossy()
+                .into_owned()
+                .into();
+        }
+
+        self.absolute_path.to_string_lossy().into_owned().into()
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {

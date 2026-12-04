@@ -1,12 +1,12 @@
-mod git_projection;
-
 use super::*;
 use std::io::ErrorKind;
+use util::ResultExt as _;
 
 #[derive(Clone)]
 struct Roots {
     project: PathBuf,
     dependencies: Vec<PathBuf>,
+    git_watch_dirs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl Roots {
@@ -22,6 +22,7 @@ impl Roots {
         Ok(Self {
             project,
             dependencies,
+            git_watch_dirs: Arc::default(),
         })
     }
 
@@ -89,6 +90,15 @@ impl ScopedFs {
     fn write_path(&self, path: &Path) -> Result<PathBuf> {
         self.roots.resolve(path, true)
     }
+
+    fn checkout_dot_git(&self, dot_git: &Path) -> Result<PathBuf> {
+        let path = self.write_path(dot_git)?;
+        anyhow::ensure!(
+            path.file_name().is_some_and(|name| name == ".git"),
+            "Expected a Git checkout in the authorized workspace"
+        );
+        Ok(path)
+    }
 }
 
 struct ScopedWatcher {
@@ -96,9 +106,22 @@ struct ScopedWatcher {
     roots: Roots,
 }
 
+impl ScopedWatcher {
+    fn resolve_watch_path(&self, path: &Path) -> Result<PathBuf> {
+        let scoped = self.roots.resolve(path, false);
+        if scoped.is_err() {
+            let git_watch_dirs = self.roots.git_watch_dirs.lock();
+            if git_watch_dirs.iter().any(|git_dir| git_dir == path) {
+                return Ok(path.to_owned());
+            }
+        }
+        scoped
+    }
+}
+
 impl Watcher for ScopedWatcher {
     fn add(&self, path: &Path) -> Result<()> {
-        let path = self.roots.resolve(path, false)?;
+        let path = self.resolve_watch_path(path)?;
         self.inner
             .as_ref()
             .context("Workspace watcher is unavailable")?
@@ -106,7 +129,7 @@ impl Watcher for ScopedWatcher {
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
-        let path = self.roots.resolve(path, false)?;
+        let path = self.resolve_watch_path(path)?;
         self.inner
             .as_ref()
             .context("Workspace watcher is unavailable")?
@@ -120,18 +143,37 @@ impl Fs for ScopedFs {
         self.write_path(path).is_ok()
     }
 
-    fn open_repo(&self, dot_git: &Path, _: Option<&Path>) -> Result<Arc<dyn GitRepository>> {
-        use git::repository::GitReadProjection as _;
-
-        let projection = git_projection::Projection::new(&self.roots, dot_git, self.inner.clone())?;
-        let snapshot = projection.snapshot();
-        Ok(Arc::new(RealGitRepository::new_scoped_read_only(
-            projection.source_git_dir(),
-            snapshot.dot_git(),
-            projection.system_git().to_owned(),
+    fn open_repo(
+        &self,
+        dot_git: &Path,
+        system_git: Option<&Path>,
+    ) -> Result<Arc<dyn GitRepository>> {
+        let dot_git = self.checkout_dot_git(dot_git)?;
+        let repository = RealGitRepository::new(
+            &dot_git,
+            None,
+            system_git.map(Path::to_owned),
             self.executor.clone(),
-            projection.clone(),
-        )?))
+        )?;
+        Ok(Arc::new(repository.read_only()))
+    }
+
+    fn git_repository_dirs(&self, dot_git: &Path) -> Option<(Arc<Path>, Arc<Path>)> {
+        let dot_git = self.checkout_dot_git(dot_git).log_err()?;
+        let (git_dir, common_dir) =
+            RealGitRepository::resolve_git_directories(&dot_git).log_err()?;
+        let git_dir = std::fs::canonicalize(git_dir).log_err()?;
+        let common_dir = std::fs::canonicalize(common_dir).log_err()?;
+
+        // A linked checkout's Git metadata can live outside the workspace. Register its
+        // watcher without widening the normal filesystem read and write roots.
+        let mut git_watch_dirs = self.roots.git_watch_dirs.lock();
+        for directory in [&git_dir, &common_dir] {
+            if !git_watch_dirs.contains(directory) {
+                git_watch_dirs.push(directory.clone());
+            }
+        }
+        Some((git_dir.into(), common_dir.into()))
     }
 
     async fn create_dir(&self, path: &Path) -> Result<()> {

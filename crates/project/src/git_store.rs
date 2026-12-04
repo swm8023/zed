@@ -115,6 +115,7 @@ pub struct GitStore {
     display_diffs: HashMap<RepositoryId, DisplayDiff>,
     worktree_ids: HashMap<RepositoryId, HashSet<WorktreeId>>,
     active_repo_id: Option<RepositoryId>,
+    active_repo_explicitly_selected: bool,
     #[allow(clippy::type_complexity)]
     loading_diffs:
         HashMap<(BufferId, DiffKind), Shared<Task<Result<Entity<BufferDiff>, Arc<anyhow::Error>>>>>,
@@ -1050,6 +1051,7 @@ impl GitStore {
             display_diffs: HashMap::default(),
             worktree_ids: HashMap::default(),
             active_repo_id: None,
+            active_repo_explicitly_selected: false,
             _subscriptions,
             loading_diffs: HashMap::default(),
             shared_diffs: HashMap::default(),
@@ -1136,10 +1138,38 @@ impl GitStore {
     }
 
     fn set_active_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
+        self.active_repo_explicitly_selected = true;
         if self.active_repo_id != Some(repo_id) {
             self.active_repo_id = Some(repo_id);
             cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(repo_id)));
         }
+    }
+
+    fn select_initial_repository(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_repository() {
+            if self.active_repo_explicitly_selected || self.active_repo_id == Some(repo_id) {
+                return;
+            }
+            let Some(candidate) = self.repositories.get(&repo_id) else {
+                return;
+            };
+            let active_path = &active.read(cx).work_directory_abs_path;
+            let candidate_path = &candidate.read(cx).work_directory_abs_path;
+            let worktree_store = self.worktree_store.read(cx);
+            let path_style = worktree_store.path_style();
+            if !path_style.starts_with(active_path, candidate_path)
+                || !worktree_store.visible_worktrees(cx).any(|worktree| {
+                    let root = worktree.read(cx).abs_path();
+                    path_style.starts_with(&root, candidate_path)
+                        && !path_style.starts_with(&root, active_path)
+                })
+            {
+                return;
+            }
+        }
+
+        self.active_repo_id = Some(repo_id);
+        cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(repo_id)));
     }
 
     pub fn set_active_repo_for_path(&mut self, project_path: &ProjectPath, cx: &mut Context<Self>) {
@@ -2519,6 +2549,7 @@ impl GitStore {
     }
 
     fn select_fallback_active_repository(&mut self, cx: &mut Context<Self>) {
+        self.active_repo_explicitly_selected = false;
         self.active_repo_id = self.repositories.keys().next().copied();
         cx.emit(GitStoreEvent::ActiveRepositoryChanged(self.active_repo_id));
     }
@@ -2711,6 +2742,7 @@ impl GitStore {
         for id in removed_ids {
             if self.active_repo_id == Some(id) {
                 self.active_repo_id = None;
+                self.active_repo_explicitly_selected = false;
                 cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
             }
             self.display_diffs.remove(&id);
@@ -2939,10 +2971,7 @@ impl GitStore {
         self.worktree_ids.insert(id, worktree_ids);
         cx.emit(GitStoreEvent::RepositoryAdded);
         self.refresh_diff_base_for_repo(id, cx);
-        self.active_repo_id.get_or_insert_with(|| {
-            cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
-            id
-        });
+        self.select_initial_repository(id, cx);
         self.activate_parked_repositories_under(&repository.work_directory_abs_path, cx);
     }
 
@@ -3437,10 +3466,9 @@ impl GitStore {
                 this.refresh_diff_base_for_repo(id, cx);
             }
 
-            this.active_repo_id.get_or_insert_with(|| {
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
-                id
-            });
+            if is_new {
+                this.select_initial_repository(id, cx);
+            }
 
             if let Some((client, project_id)) = this.downstream_client() {
                 update.project_id = project_id.to_proto();
@@ -3465,8 +3493,7 @@ impl GitStore {
                 client.send(update).log_err();
             }
             if this.active_repo_id == Some(id) {
-                this.active_repo_id = this.repositories.keys().next().copied();
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(this.active_repo_id));
+                this.select_fallback_active_repository(cx);
             }
             cx.emit(GitStoreEvent::RepositoryRemoved(id));
         });
@@ -7015,6 +7042,7 @@ impl Repository {
                 return;
             };
             git_store.active_repo_id = Some(id);
+            git_store.active_repo_explicitly_selected = true;
             cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
         });
     }
@@ -10239,7 +10267,6 @@ impl Repository {
                 let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
                     bail!("not a local repository")
                 };
-                backend.refresh().await?;
                 let snapshot = compute_snapshot(this.clone(), backend.clone(), &mut cx).await;
                 this.update(&mut cx, |this, cx| {
                     this.clear_pending_ops(cx);
@@ -10578,13 +10605,6 @@ impl Repository {
 
                 if changed_paths.is_empty() {
                     return Ok(());
-                }
-
-                if let Err(error) = backend.refresh().await {
-                    this.update(&mut cx, |this, _| {
-                        this.paths_needing_status_update.extend(changed_paths);
-                    })?;
-                    return Err(error);
                 }
 
                 let has_head = prev_snapshot.head_commit.is_some();

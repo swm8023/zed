@@ -226,6 +226,10 @@ pub trait Fs: Send + Sync {
         bail!("Git repositories are not supported in the browser")
     }
 
+    fn git_repository_dirs(&self, _dot_git: &Path) -> Option<(Arc<Path>, Arc<Path>)> {
+        None
+    }
+
     async fn git_init(
         &self,
         _abs_work_directory: &Path,
