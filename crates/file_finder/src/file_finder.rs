@@ -45,8 +45,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
-    item::PreviewTabsSettings, notifications::NotifyResultExt, pane,
+    MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace, item::PreviewTabsSettings,
+    notifications::NotifyResultExt, pane,
 };
 use zed_actions::search::ToggleIncludeIgnored;
 
@@ -408,6 +408,7 @@ pub struct FileFinderDelegate {
     has_changed_selected_index: bool,
     cancel_flag: Arc<AtomicBool>,
     search_in_flight: Arc<AtomicBool>,
+    remote_search_status: Option<&'static str>,
     history_items: Vec<FoundPath>,
     history_refresh: Task<()>,
     separate_history: bool,
@@ -454,6 +455,7 @@ impl PartialOrd for ProjectPanelOrdMatch {
 #[derive(Debug, Default)]
 struct Matches {
     separate_history: bool,
+    matched_on_host: bool,
     matches: Vec<Match>,
 }
 
@@ -636,22 +638,46 @@ impl Matches {
             return;
         };
 
-        let worktree_name_by_id = worktree_names_for_history_matching(&worktree_store, cx);
-        let new_history_matches = matching_history_items(
-            history_items,
-            currently_opened,
-            worktree_name_by_id,
-            query,
-            path_style,
-        );
+        let history_by_path = self.matched_on_host.then(|| {
+            history_items
+                .clone()
+                .into_iter()
+                .map(|path| (&path.project, path))
+                .collect::<HashMap<_, _>>()
+        });
+        let mut new_history_matches = if self.matched_on_host {
+            HashMap::default()
+        } else {
+            matching_history_items(
+                history_items,
+                currently_opened,
+                worktree_names_for_history_matching(&worktree_store, cx),
+                query,
+                path_style,
+            )
+        };
         let new_search_matches: Vec<Match> = new_search_matches
-            .filter(|path_match| {
-                !new_history_matches.contains_key(&ProjectPath {
+            .filter_map(|path_match| {
+                let project_path = ProjectPath {
                     path: path_match.0.path.clone(),
                     worktree_id: WorktreeId::from_usize(path_match.0.worktree_id),
-                })
+                };
+                if let Some(path) = history_by_path
+                    .as_ref()
+                    .and_then(|history| history.get(&project_path))
+                {
+                    new_history_matches.insert(
+                        project_path,
+                        Match::History {
+                            path: (*path).clone(),
+                            panel_match: Some(path_match),
+                        },
+                    );
+                    return None;
+                }
+                (!new_history_matches.contains_key(&project_path))
+                    .then_some(Match::Search(path_match))
             })
-            .map(Match::Search)
             .collect();
 
         if extend_old_matches {
@@ -1073,6 +1099,7 @@ impl FileFinderDelegate {
             selected_index: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             search_in_flight: Arc::new(AtomicBool::new(false)),
+            remote_search_status: None,
             history_items,
             history_refresh: Task::ready(()),
             separate_history,
@@ -1255,6 +1282,66 @@ impl FileFinderDelegate {
             .collect::<Vec<_>>();
         let include_root_name = !should_hide_root_in_entry_path(&worktree_store, cx);
         let path_style = self.project.read(cx).path_style(cx);
+        if cfg!(target_family = "wasm") && self.project.read(cx).is_via_remote_server() {
+            let search_id = util::post_inc(&mut self.search_count);
+            let response = self.project.read(cx).find_project_files_on_host(
+                query.path_query().to_owned(),
+                relative_to,
+                self.include_ignored,
+                include_root_name,
+                cx,
+            );
+            return cx.spawn_in(window, async move |picker, cx| {
+                let result = response.await;
+                picker
+                    .update(cx, |picker, cx| {
+                        let delegate = &mut picker.delegate;
+                        if search_id < delegate.latest_search_id {
+                            return;
+                        }
+                        match result.log_err() {
+                            Some(response) if !response.cancelled => {
+                                delegate.remote_search_status = if response.indexing {
+                                    Some("Hub is indexing files")
+                                } else if response.truncated {
+                                    Some("Showing the best matches")
+                                } else {
+                                    None
+                                };
+                                let matches = response.matches.into_iter().filter_map(|entry| {
+                                    let path = entry.project_path?;
+                                    Some(ProjectPanelOrdMatch(PathMatch {
+                                        score: entry.score,
+                                        positions: entry
+                                            .positions
+                                            .into_iter()
+                                            .map(|position| position as usize)
+                                            .collect(),
+                                        worktree_id: WorktreeId::from_proto(path.worktree_id)
+                                            .to_usize(),
+                                        path: RelPath::from_unix_str(&path.path).log_err()?.into(),
+                                        path_prefix: RelPath::from_unix_str(&entry.path_prefix)
+                                            .log_err()?
+                                            .into(),
+                                        is_dir: false,
+                                        distance_to_relative_ancestor: usize::try_from(
+                                            entry.ancestor_distance,
+                                        )
+                                        .unwrap_or(usize::MAX),
+                                    }))
+                                });
+                                delegate.set_search_matches(search_id, false, query, matches, cx);
+                            }
+                            Some(_) => {}
+                            None => {
+                                delegate.remote_search_status = Some("Hub file search unavailable");
+                                delegate.set_search_matches(search_id, false, query, None, cx);
+                            }
+                        }
+                    })
+                    .log_err();
+            });
+        }
         let mut exact_matches = Vec::new();
         if !query.path_query().ends_with(path_style.separators_ch())
             && let Ok(query_path) = RelPath::new(Path::new(query.path_query()), path_style)
@@ -1396,6 +1483,8 @@ impl FileFinderDelegate {
             };
 
             let path_style = self.project.read(cx).path_style(cx);
+            self.matches.matched_on_host =
+                cfg!(target_family = "wasm") && self.project.read(cx).is_via_remote_server();
             self.matches.push_new_matches(
                 self.project.read(cx).worktree_store(),
                 cx,
@@ -1408,7 +1497,9 @@ impl FileFinderDelegate {
             );
 
             let query_path = query.path_query();
-            if let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style) {
+            if self.remote_search_status.is_none()
+                && let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style)
+            {
                 let original_query_path = query_path.clone();
                 let available_worktree = self
                     .project
@@ -2018,6 +2109,20 @@ impl PickerDelegate for FileFinderDelegate {
         "Search project files...".into()
     }
 
+    fn render_header(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        self.remote_search_status.map(|status| {
+            div()
+                .px_3()
+                .py_1()
+                .child(Label::new(status).color(Color::Muted))
+                .into_any_element()
+        })
+    }
+
     fn searchbar_trailer(
         &self,
         _window: &mut Window,
@@ -2108,6 +2213,7 @@ impl PickerDelegate for FileFinderDelegate {
         };
 
         if raw_query.is_empty() {
+            self.remote_search_status = None;
             // if there was no query before, and we already have some (history) matches
             // there's no need to update anything, since nothing has changed.
             // We also want to populate matches set from history entries on the first update.

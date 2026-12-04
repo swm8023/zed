@@ -506,7 +506,12 @@ message Envelope {
     GetExtensionGrammar get_extension_grammar = 496;
     GetExtensionGrammarResponse get_extension_grammar_response = 497;
     GetExtensionLanguageQueries get_extension_language_queries = 498;
-    GetExtensionLanguageQueriesResponse get_extension_language_queries_response = 499; // current max
+    GetExtensionLanguageQueriesResponse get_extension_language_queries_response = 499;
+    FindProjectFiles find_project_files = 500;
+    FindProjectFilesResponse find_project_files_response = 501;
+    CancelProjectFileSearch cancel_project_file_search = 502;
+    ReadProjectDirectory read_project_directory = 503;
+    ReadProjectDirectoryResponse read_project_directory_response = 504; // current max
   }
 
   reserved 87 to 88;

@@ -624,6 +624,131 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
 }
 
 #[gpui::test]
+async fn test_read_project_directory_pages_and_versions(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let mut project_files = serde_json::Map::new();
+    project_files.insert("nested".into(), json!({ "deep.rs": "nested" }));
+    for number in 0..260 {
+        project_files.insert(format!("file{number}.rs"), json!("content"));
+    }
+    fs.insert_tree(path!("/project"), project_files.into()).await;
+    let (project, _) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let request = proto::ReadProjectDirectory {
+        worktree_id,
+        ..Default::default()
+    };
+    let first = client.request(request.clone()).await.unwrap();
+    assert_eq!(first.directory.as_ref().unwrap().path, "");
+    assert_eq!(first.children.len(), 256);
+    assert_eq!(first.children[0].path, "nested");
+    assert_eq!(first.children[1].path, "file0.rs");
+    assert_eq!(first.children[3].path, "file2.rs");
+    let after = first.next_after.clone().expect("a second page");
+    let second = client
+        .request(proto::ReadProjectDirectory {
+            after: Some(after.clone()),
+            known_version: Some(first.version.clone()),
+            ..request.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.children.len(), 5);
+    assert_eq!(second.children.last().unwrap().path, "file259.rs");
+    assert!(second.next_after.is_none());
+    let cached = client
+        .request(proto::ReadProjectDirectory {
+            known_version: Some(first.version.clone()),
+            ..request.clone()
+        })
+        .await
+        .unwrap();
+    assert!(cached.unchanged);
+    assert!(cached.children.is_empty());
+
+    fs.insert_file(path!("/project/new.rs"), b"new".to_vec()).await;
+    cx.run_until_parked();
+    let refreshed = client
+        .request(proto::ReadProjectDirectory {
+            after: Some(after),
+            known_version: Some(first.version.clone()),
+            ..request
+        })
+        .await
+        .unwrap();
+    assert!(refreshed.reset_cursor);
+    assert_ne!(refreshed.version, first.version);
+    assert_eq!(refreshed.children[0].path, "nested");
+}
+
+#[gpui::test]
+async fn test_find_project_files_uses_host_worktree(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "engine": {}, "tools": {} }))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    headless.update(server_cx, |headless, cx| {
+        headless
+            .worktree_store
+            .update(cx, |store, cx| store.unshared(cx));
+    });
+    fs.insert_file(path!("/project/engine/TrackGate.cpp"), b"engine".to_vec())
+        .await;
+    fs.insert_file(path!("/project/tools/TrackGate.cpp"), b"tools".to_vec())
+        .await;
+    cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(worktree.entry_for_path(rel_path("engine/TrackGate.cpp")).is_none());
+    });
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let response = client
+        .request(proto::FindProjectFiles {
+            search_id: 1,
+            query: "TrGa.cpp".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!response.indexing);
+    assert!(!response.truncated);
+    let mut paths = response
+        .matches
+        .into_iter()
+        .map(|entry| {
+            assert!(!entry.positions.is_empty());
+            entry.project_path.unwrap().path
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, ["engine/TrackGate.cpp", "tools/TrackGate.cpp"]);
+}
+
+#[gpui::test]
 async fn test_remote_project_search(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

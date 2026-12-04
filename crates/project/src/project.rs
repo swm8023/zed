@@ -1861,6 +1861,47 @@ impl Project {
         self.remote_client.clone()
     }
 
+    pub fn find_project_files_on_host(
+        &self,
+        query: String,
+        relative_to: Option<Arc<RelPath>>,
+        include_ignored: Option<bool>,
+        include_root_name: bool,
+        cx: &App,
+    ) -> Task<Result<proto::FindProjectFilesResponse>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_SEARCH_ID: AtomicU64 = AtomicU64::new(1);
+        let Some(remote) = &self.remote_client else {
+            return Task::ready(Err(anyhow!("No remote project connection")));
+        };
+        let client = remote.read(cx).proto_client();
+        let search_id = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
+        let request = proto::FindProjectFiles {
+            search_id,
+            query,
+            relative_to: relative_to.map(|path| path.as_unix_str().to_owned()),
+            include_ignored,
+            include_root_name,
+        };
+        cx.background_spawn(async move {
+            let cancel = util::defer({
+                let client = client.clone();
+                move || {
+                    client
+                        .send(proto::CancelProjectFileSearch {
+                            search_id,
+                            project_id: REMOTE_SERVER_PROJECT_ID,
+                        })
+                        .log_err();
+                }
+            });
+            let response = client.request(request).await;
+            cancel.abort();
+            response
+        })
+    }
+
     #[inline]
     pub fn node_runtime(&self) -> Option<&NodeRuntime> {
         self.node.as_ref()

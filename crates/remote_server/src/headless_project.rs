@@ -15,8 +15,8 @@ use http_client::HttpClient;
 use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation};
 use node_runtime::NodeRuntime;
 use project::{
-    LspStore, LspStoreEvent, ManifestTree, PrettierStore, ProjectEnvironment, ProjectPath,
-    ToolchainStore, WorktreeId,
+    LspStore, LspStoreEvent, ManifestTree, PathMatchCandidateSet, PrettierStore,
+    ProjectEnvironment, ProjectPath, ToolchainStore, WorktreeId,
     buffer_store::{BufferStore, BufferStoreEvent},
     debugger::{breakpoint_store::BreakpointStore, dap_store::DapStore},
     git_store::GitStore,
@@ -32,8 +32,9 @@ use project::{
 };
 use rpc::{
     AnyProtoClient, TypedEnvelope,
-    proto::{self, REMOTE_SERVER_PEER_ID, REMOTE_SERVER_PROJECT_ID},
+    proto::{self, Message as _, REMOTE_SERVER_PEER_ID, REMOTE_SERVER_PROJECT_ID},
 };
+use sha2::{Digest as _, Sha256};
 use smol::process::Child;
 
 use settings::{Settings as _, SettingsLocation, initial_server_settings_content};
@@ -43,13 +44,17 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use terminal::terminal_settings::TerminalSettings;
-use util::{ResultExt, paths::PathStyle, rel_path::RelPath};
+use util::{
+    ResultExt,
+    paths::{PathStyle, SortMode, SortOrder, compare_rel_paths_by},
+    rel_path::RelPath,
+};
 use worktree::Worktree;
 
 pub struct HeadlessProject {
@@ -74,6 +79,7 @@ pub struct HeadlessProject {
     pub kernels: HashMap<String, Child>,
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
+    active_file_search: Option<(u64, Arc<AtomicBool>)>,
     initial_extensions_ready: Shared<Task<()>>,
     desktop_extensions_dir: Option<PathBuf>,
 }
@@ -330,6 +336,8 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_extension_grammar);
+        session.add_request_handler(cx.weak_entity(), Self::handle_find_project_files);
+        session.add_request_handler(cx.weak_entity(), Self::handle_read_project_directory);
         session.add_request_handler(
             cx.weak_entity(),
             Self::handle_get_extension_language_queries,
@@ -351,6 +359,7 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_download_file_by_path);
 
         session.add_entity_message_handler(Self::handle_find_search_candidates_cancel);
+        session.add_entity_message_handler(Self::handle_cancel_project_file_search);
         session.add_entity_request_handler(BufferStore::handle_update_buffer);
         session.add_entity_message_handler(BufferStore::handle_close_buffer);
 
@@ -450,6 +459,7 @@ impl HeadlessProject {
             kernels: Default::default(),
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
+            active_file_search: None,
             initial_extensions_ready,
             desktop_extensions_dir,
         }
@@ -1216,6 +1226,240 @@ impl HeadlessProject {
             child.kill().log_err();
         }
         Ok(proto::Ack {})
+    }
+
+    async fn handle_read_project_directory(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReadProjectDirectory>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::ReadProjectDirectoryResponse> {
+        let request = envelope.payload;
+        let path: Arc<RelPath> = RelPath::from_unix_str(&request.path)?.into();
+        let worktree = this.read_with(&cx, |this, cx| {
+            this.worktree_store
+                .read(cx)
+                .worktree_for_id(WorktreeId::from_proto(request.worktree_id), cx)
+        });
+        let worktree = worktree.context("Unknown worktree")?;
+        let scan = worktree.update(&mut cx, |worktree, cx| {
+            let entry = worktree
+                .entry_for_path(&path)
+                .context("Unknown directory")?;
+            anyhow::ensure!(entry.is_dir(), "Not a directory");
+            let entry_id = entry.id;
+            Ok::<_, anyhow::Error>(
+                entry
+                    .kind
+                    .is_unloaded()
+                    .then(|| worktree.expand_entry(entry_id, cx))
+                    .flatten(),
+            )
+        })?;
+        if let Some(scan) = scan {
+            scan.await?;
+        }
+        let snapshot = worktree.read_with(&cx, |worktree, _| worktree.snapshot());
+        cx.background_spawn(async move {
+            const PAGE_ENTRIES: usize = 256;
+            const PAGE_BYTES: usize = 80 * 1024;
+            let directory = snapshot
+                .entry_for_path(&path)
+                .context("Directory was removed")?;
+            anyhow::ensure!(directory.is_dir(), "Not a directory");
+            let sort_mode = match proto::ProjectDirectorySortMode::try_from(request.sort_mode)? {
+                proto::ProjectDirectorySortMode::DirectoriesFirst => SortMode::DirectoriesFirst,
+                proto::ProjectDirectorySortMode::FilesFirst => SortMode::FilesFirst,
+                proto::ProjectDirectorySortMode::Mixed => SortMode::Mixed,
+            };
+            let sort_order = match proto::ProjectDirectorySortOrder::try_from(request.sort_order)? {
+                proto::ProjectDirectorySortOrder::Natural => SortOrder::Default,
+                proto::ProjectDirectorySortOrder::Upper => SortOrder::Upper,
+                proto::ProjectDirectorySortOrder::Lower => SortOrder::Lower,
+                proto::ProjectDirectorySortOrder::Unicode => SortOrder::Unicode,
+                proto::ProjectDirectorySortOrder::Extension => SortOrder::Extension,
+            };
+            let mut entries = snapshot
+                .child_entries(&path)
+                .filter(|entry| !request.hide_ignored || !entry.is_ignored)
+                .filter(|entry| !request.hide_hidden || !entry.is_hidden)
+                .collect::<Vec<_>>();
+            entries.sort_unstable_by(|a, b| {
+                compare_rel_paths_by(
+                    (&a.path, a.is_file()),
+                    (&b.path, b.is_file()),
+                    sort_mode,
+                    sort_order,
+                )
+            });
+
+            let directory = proto::Entry::from(directory);
+            let mut digest = Sha256::new();
+            digest.update(snapshot.abs_path().to_string_lossy().as_bytes());
+            digest.update(request.worktree_id.to_le_bytes());
+            digest.update([request.hide_ignored.into(), request.hide_hidden.into()]);
+            digest.update(request.sort_mode.to_le_bytes());
+            digest.update(request.sort_order.to_le_bytes());
+            let mut encoded = directory.encode_length_delimited_to_vec();
+            digest.update(&encoded);
+            for entry in &entries {
+                encoded.clear();
+                proto::Entry::from(*entry).encode_length_delimited(&mut encoded)?;
+                digest.update(&encoded);
+            }
+            let version = hex::encode(digest.finalize());
+            let known_version = request.known_version.as_deref() == Some(version.as_str());
+            let unchanged = known_version && request.after.is_none();
+            let start_index = known_version
+                .then(|| {
+                    let after = request.after.as_deref()?;
+                    entries
+                        .iter()
+                        .position(|entry| entry.path.as_unix_str() == after)
+                        .map(|index| index + 1)
+                })
+                .flatten();
+            let reset_cursor = request.after.is_some() && start_index.is_none();
+            let mut response = proto::ReadProjectDirectoryResponse {
+                directory: Some(directory),
+                version,
+                unchanged,
+                reset_cursor,
+                ..Default::default()
+            };
+            if unchanged {
+                return Ok(response);
+            }
+
+            let mut bytes = response.encoded_len();
+            for entry in entries.into_iter().skip(start_index.unwrap_or(0)) {
+                let entry = proto::Entry::from(entry);
+                bytes += entry.encoded_len() + 6;
+                if response.children.len() == PAGE_ENTRIES || bytes > PAGE_BYTES {
+                    let last = response
+                        .children
+                        .last()
+                        .context("Directory page limit exceeded")?;
+                    response.next_after = Some(last.path.clone());
+                    break;
+                }
+                response.children.push(entry);
+            }
+            Ok(response)
+        })
+        .await
+    }
+
+    async fn handle_find_project_files(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::FindProjectFiles>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::FindProjectFilesResponse> {
+        const MAX_MATCHES: usize = 100;
+        const MAX_MATCH_BYTES: usize = 48 * 1024;
+        let request = envelope.payload;
+        anyhow::ensure!(request.query.len() <= 1024, "file query is too long");
+        let relative_to = request
+            .relative_to
+            .as_deref()
+            .map(RelPath::from_unix_str)
+            .transpose()?
+            .map(Arc::from);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (candidates, indexing) = this.update(&mut cx, |this, cx| {
+            if let Some((_, previous)) = this
+                .active_file_search
+                .replace((request.search_id, cancelled.clone()))
+            {
+                previous.store(true, Ordering::Release);
+            }
+            let mut indexing = false;
+            let candidates = this
+                .worktree_store
+                .read(cx)
+                .visible_worktrees_and_single_files(cx)
+                .map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    indexing |= worktree.completed_scan_id() < worktree.scan_id();
+                    PathMatchCandidateSet {
+                        snapshot: worktree.snapshot(),
+                        include_ignored: request.include_ignored.unwrap_or_else(|| {
+                            worktree.root_entry().is_some_and(|entry| entry.is_ignored)
+                        }),
+                        include_root_name: request.include_root_name,
+                        candidates: project::Candidates::Files,
+                    }
+                })
+                .collect::<Vec<_>>();
+            (candidates, indexing)
+        });
+        let matches = fuzzy_nucleo::match_path_sets(
+            &candidates,
+            &request.query,
+            &relative_to,
+            fuzzy_nucleo::PathMatchOptions {
+                max_results: fuzzy_nucleo::MaxResults::limit::<{ MAX_MATCHES + 1 }>(),
+                cancel_flag: Some(&cancelled),
+                ..Default::default()
+            },
+            cx.background_executor().clone(),
+        )
+        .await;
+        this.update(&mut cx, |this, _| {
+            if this
+                .active_file_search
+                .as_ref()
+                .is_some_and(|(_, active)| Arc::ptr_eq(active, &cancelled))
+            {
+                this.active_file_search.take();
+            }
+        });
+        let mut response = proto::FindProjectFilesResponse {
+            indexing,
+            cancelled: cancelled.load(Ordering::Acquire),
+            ..Default::default()
+        };
+        if response.cancelled {
+            return Ok(response);
+        }
+        let mut bytes = 0;
+        for file in matches {
+            let result = proto::ProjectFileMatch {
+                project_path: Some(proto::ProjectPath {
+                    worktree_id: WorktreeId::from_usize(file.worktree_id).to_proto(),
+                    path: file.path.as_unix_str().to_owned(),
+                }),
+                path_prefix: file.path_prefix.as_unix_str().to_owned(),
+                positions: file
+                    .positions
+                    .into_iter()
+                    .map(|position| position as u32)
+                    .collect(),
+                score: file.score,
+                ancestor_distance: file.distance_to_relative_ancestor as u64,
+            };
+            bytes += result.encoded_len() + 6;
+            if response.matches.len() == MAX_MATCHES || bytes > MAX_MATCH_BYTES {
+                response.truncated = true;
+                break;
+            }
+            response.matches.push(result);
+        }
+        Ok(response)
+    }
+
+    async fn handle_cancel_project_file_search(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CancelProjectFileSearch>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |this, _| {
+            if let Some((search_id, cancelled)) = &this.active_file_search
+                && *search_id == envelope.payload.search_id
+            {
+                cancelled.store(true, Ordering::Release);
+            }
+        });
+        Ok(())
     }
 
     async fn handle_find_search_candidates(

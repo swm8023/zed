@@ -27,6 +27,7 @@
 
 **文件** `crates/proto/proto/worktree.proto`、`crates/proto/proto/zed.proto`、`crates/proto/src/proto.rs`、`crates/worktree/src/worktree.rs`、`crates/remote_server/src/headless_project.rs`、`crates/remote_server/src/server.rs`、`crates/project/src/worktree_store.rs`、`crates/project_panel/src/project_panel.rs`、`script/windows-local-web/workspace_state.js`。
 
+- [x] 实现 `ReadProjectDirectory` 的 Hub 处理。现有 Web 二进制拒绝该请求，新增的 `test_read_project_directory_pages_and_versions` 验证解析、分页、排序、哈希命中和过期游标重置。
 - [ ] 在 scoped Web 工作区测试中验证 AddWorktree 后只有根描述和根页可以到达客户端。未列出的子目录可在展开、定位、展开全部和翻页时获取。记录现有连接会继续发送子目录的基线。
 - [ ] 新增 Web 目录读取及订阅消息，携带工作树、规范化目录路径、过滤和排序、页边界、目录版本与事件位置。Hub 仅从授权项目工作树生成内容，同版本响应复用缓存，事件不连续时请求目录页。批次同时限制条目和字节。
 - [ ] 在 Web 装配中选择按需路径，浏览器保留请求过的目录页和展开状态。Explorer 的操作继续使用服务器分配的条目标识。将子目录设置、Git 与诊断数据按路径和视图请求，确认打开活动文件时取得有效设置。
@@ -39,9 +40,10 @@
 **文件** `crates/file_finder/src/file_finder.rs`、`crates/project/src/project.rs`、`crates/project/src/project_search.rs`、`crates/remote_server/src/headless_project.rs`、`crates/proto/proto/zed.proto`。
 
 - [ ] 在只有根页的工作区搜索深层同名文件。断言可以按路径区分并直接打开，结果上限和索引状态可观察。记录现有文件查找依赖客户端快照的基线。
-- [ ] 提供按路径匹配的已取消或可分页的 Web 查询。在后台使用现有 `PathMatchCandidateSet` 和 `fuzzy_nucleo` 排序，响应带工作树、相对路径、高亮位置与分值。
-- [ ] 接入 File Finder 的 Web 远程分支，沿用解析行列、最近项与选中行为。新查询替换旧查询，同时保持授权及项目筛选。
+- [x] 提供可取消且有条数和字节上限的 Web 查询。在后台使用现有 `PathMatchCandidateSet` 和 `fuzzy_nucleo` 排序，响应带工作树、相对路径、高亮位置与分值。现有发行版按预期拒绝新 RPC，新增的 `test_find_project_files_uses_host_worktree` 通过。
+- [x] 接入 File Finder 的 Web 远程分支，沿用解析行列、最近项与选中行为。新查询替换旧查询，同时保持授权及项目筛选。Windows `cargo check -p file_finder` 通过。
 - [ ] 用 `cargo test -p file_finder --lib` 和本地 Edge 查找并打开未展开文件，再 checkpoint。
+  当前基线的测试代码引用已移除的 `Match::Channel`，导致测试套件编译失败。该引用已在基线 `66e986bbd7` 核实，聚焦的 Hub 查询测试可以独立执行。
 
 ## 4. 项目搜索流式返回预览
 
