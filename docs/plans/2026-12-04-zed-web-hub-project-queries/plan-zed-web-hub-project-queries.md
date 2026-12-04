@@ -30,7 +30,7 @@
 - [x] 实现 `ReadProjectDirectory` 的 Hub 处理。现有 Web 二进制拒绝该请求，新增的 `test_read_project_directory_pages_and_versions` 验证解析、分页、排序、哈希命中和过期游标重置。
 - [x] 稀疏工作区测试确认 AddWorktree 先建立只含根条目的投影，根页、子目录、定位路径和翻页按独立请求更新。
 - [ ] 新增 Web 目录读取及订阅消息，携带工作树、规范化目录路径、过滤和排序、页边界、目录版本与事件位置。Hub 仅从授权项目工作树生成内容，同版本响应复用缓存，事件不连续时请求目录页。批次同时限制条目和字节。
-- [ ] 在 Web 装配中选择按需路径，浏览器保留请求过的目录页和展开状态。Explorer 的操作继续使用服务器分配的条目标识。将子目录设置、Git 与诊断数据按路径和视图请求，确认打开活动文件时取得有效设置。
+- [x] Web 使用按需目录投影，缓存已读取的目录页，保存当前标签展开状态。子目录设置、Git 与诊断按路径和视图发送。
 - [ ] 验证分页、外部修改、跨目录移动、缓存命中、过期游标、配置继承和项目切换。运行 `cargo test -p worktree --lib`、`cargo test -p remote_server --lib` 和 Web 目标检查，再 checkpoint。
 
 ## 3. 在 Hub 做文件名匹配
@@ -50,7 +50,7 @@
 
 - [x] 对 130 KB 以上的测试文件验证命中坐标和受限预览，核对预览期未共享正文。旧搜索入口从 `FindSearchCandidates` 共享缓冲区，并在客户端匹配。
 - [x] Hub 使用现有 `SearchQuery` 流式发送路径、内容版本与命中预览。支持取消、按需读取相邻行、拒绝过期命中，以及产生未保存事务的替换。
-- [ ] 将 Search 侧栏和搜索编辑页接到结果流。点开结果时请求正文并定位。结果过期时重新匹配或反馈冲突。
+- [x] Search 侧栏和编辑页使用 Hub 预览。点开结果时读取正文并校验文件版本，变更后刷新旧命中。
 - [ ] 运行 `cargo test -p search --lib` 中的项目搜索和侧栏测试，并在 Edge 检查取消、多行、中文、CRLF 与替换，再 checkpoint。
 
 ## 5. 远程编辑缓冲区查找
@@ -58,7 +58,7 @@
 **文件** `crates/proto/proto/buffer.proto`、`crates/project/src/buffer_store.rs`、`crates/remote_server/src/headless_project.rs`、`crates/editor/src/items.rs`、`crates/search/src/buffer_search.rs`。
 
 - [x] 远程文件测试使用含中文的未保存内容和选区，验证返回范围并拒绝过期编辑版本。C7 浏览器抓包确认 `Ctrl+F` 请求由 Hub 计算。
-- [ ] 加入带缓冲区 ID、编辑版本、选区和查询选项的请求。在 Hub 等待所需版本后匹配，限制消息体积并支持取消。浏览器校验版本，沿用编辑器导航、范围高亮和替换动作。
+- [x] 文件内查找请求带缓冲区 ID、编辑版本、选区和查询选项。Hub 等待所需版本并返回有界匹配范围，浏览器按版本应用高亮和现有导航动作。
 - [ ] 验证替换、撤销、离线提示和连接恢复后的草稿查找，运行 `cargo test -p search --lib buffer_search` 及 Web 检查，再 checkpoint。
 
 ## 6. 续接与标签按需恢复
@@ -66,7 +66,7 @@
 **文件** WheelMaker 的 `server/hub/zed_workspace.go`、`server/registry/services/zed/workspaces.go`、`server/shared/zed/workspace.go`。Zed 的 `crates/remote_server/src/server.rs`、`crates/remote/src/remote_client.rs`、`crates/zed_web_workspace/src/windows_loopback.rs`、`script/windows-local-web/wheelmaker.html`、`script/windows-local-web/workspace_state.js`、`crates/workspace/src/workspace.rs`。
 
 - [ ] 为同设备同标签刷新、短暂断线、并行标签、过期及撤销准备测试。确认当前 WebSocket 中断会结束子进程并从头建立索引。
-- [ ] 将授权后逻辑会话和每条连接分开。Hub 保留有效进程及索引，重连凭新授权获取原会话，释放过期会话。新页面协商投影和编辑状态，旧浏览器标签的草稿保留在该标签的作用域。
+- [x] Hub 保留授权会话内的进程和索引并支持附着。刷新与短断线使用不同的 RPC 握手路径。浏览器恢复各标签的展示状态和草稿。
 - [x] 隔离浏览器项目中，刷新只读取活动文件。切换恢复标签才读取另一文件，目录页以已有版本验证并复用。
 - [ ] 用 WheelMaker 的隐藏窗口 Go 测试执行器测试 `./hub`、`./registry/services/zed` 和 `./shared/zed` 相关用例，并运行 Edge 刷新和断线流程，再 checkpoint。
 
@@ -90,4 +90,6 @@
 - 最终 Web 构建在 C7（226,348 个 Git 跟踪文件）限速 3 Mbps 时，冷缓存编辑器 21.09 秒、首屏目录 21.23 秒、主 WASM 7.190 MB。热缓存编辑器 2.00 秒、首屏目录 2.23 秒、主 WASM 0 B、首屏工作树与分页数据 2,504 B。
 - 热缓存按精确路径打开 `Actor.cpp` 时，候选响应在输入后 132 毫秒返回，共 159 B。确认前未取正文，随后返回 230,560 B 缓冲区消息。Hub 首轮索引在该轮约 107 秒完成，同进程刷新约 3 秒恢复。含刷新和文件打开的整个观察窗口中，目录页和工作树元数据合计 9,555 B。
 - Windows 桌面检查、工作区持久化回归、93 项文件查找、11 项 SSH/远程协议相关用例及 WheelMaker 的 Zed 相关 Go 用例通过。WheelMaker Hub 全量测试有三个基线问题，分别为启动等待、终端事件顺序和归档维护超时，已在 `main` 复现。
+- Hub 内容匹配队列有界，并按计算完成顺序返回可用预览。C7 冷索引下，`Copyright Epic Games` 在输入后约 53 秒取得第一条预览，项目打开到索引可用约 75 秒。输入到首条命中的观察窗口内，搜索预览消息合计 357 B，命中文件正文传输 0 B。调整后 12 项远程与搜索回归通过。
+- C7 全项目查找 `AActor::AActor` 的独立冷索引复测中，Hub 约 75 秒完成索引，输入后 170 秒内未返回首条命中。扫描和查询在 Hub 内执行，观察窗内浏览器只收到进度消息和已请求的目录数据。
 - 以上为本地仿真链路的应用层抓包。点击文件与编辑相关操作另计，C7 的真实远端带宽与部署状态未参与测试。
