@@ -2,7 +2,7 @@
 /// The tests in this file assume that server_cx is running on Windows too.
 /// We neead to find a way to test Windows-Non-Windows interactions.
 use crate::headless_project::HeadlessProject;
-use client::{Client};
+use client::Client;
 use clock::FakeSystemClock;
 use collections::{HashMap, HashSet};
 use languages::rust_lang;
@@ -624,17 +624,112 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
 }
 
 #[gpui::test]
-async fn test_read_project_directory_pages_and_versions(
+async fn test_search_project_previews_does_not_share_file_text(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
     let fs = FakeFs::new(server_cx.executor());
-    let mut project_files = serde_json::Map::new();
-    project_files.insert("nested".into(), json!({ "deep.rs": "nested" }));
-    for number in 0..260 {
-        project_files.insert(format!("file{number}.rs"), json!("content"));
+    let text = format!("{} needle\n", "long context ".repeat(10_000));
+    fs.insert_tree(path!("/project"), json!({ "src": { "match.txt": text } }))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .unwrap();
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let mut stream = client
+        .request_stream(proto::SearchProjectPreviews {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            handle: 1,
+            query: Some(proto::SearchQuery {
+                query: "needle".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let mut results = Vec::new();
+    while let Some(batch) = stream.next().await {
+        results.extend(batch.unwrap().hits);
     }
-    fs.insert_tree(path!("/project"), project_files.into()).await;
+    assert_eq!(results.len(), 1);
+    let hit = &results[0];
+    assert_eq!(hit.path.as_ref().unwrap().path, "src/match.txt");
+    assert_eq!(hit.row, 0);
+    assert_eq!(hit.column, 130_001);
+    assert!(hit.line.len() <= 512);
+    assert_eq!(
+        &hit.line[hit.highlight_start as usize..hit.highlight_end as usize],
+        "needle"
+    );
+    headless.read_with(server_cx, |project, cx| {
+        assert!(!project.buffer_store.read(cx).has_shared_buffers());
+    });
+
+    let hit_file = proto::ProjectSearchReplacement {
+        path: hit.path.clone(),
+        revision: hit.revision.clone(),
+        ranges: vec![proto::ProjectSearchRange {
+            row: hit.row,
+            column: hit.column,
+            end_row: hit.end_row,
+            end_column: hit.end_column,
+        }],
+    };
+    let query = project::search::SearchQuery::from_proto(
+        proto::SearchQuery {
+            query: "needle".into(),
+            ..Default::default()
+        },
+        util::paths::PathStyle::local(),
+    )
+    .unwrap();
+    let mut stale = hit_file.clone();
+    stale.revision[0] ^= 1;
+    let result = project
+        .update(cx, |project, cx| {
+            project.replace_project_search_matches_on_host(&query, "thread".into(), vec![stale], cx)
+        })
+        .await;
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Search results changed")
+    );
+    let result = project
+        .update(cx, |project, cx| {
+            project.replace_project_search_matches_on_host(
+                &query,
+                "thread".into(),
+                vec![hit_file],
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.0.len(), 1);
+    let buffer = result.0.keys().next().unwrap();
+    buffer.read_with(cx, |buffer, _| {
+        assert!(buffer.text().ends_with(" thread\n"));
+        assert!(buffer.is_dirty());
+    });
+}
+
+#[gpui::test]
+async fn test_find_buffer_matches_uses_requested_unsaved_version(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "file.txt": "needle\n" }))
+        .await;
     let (project, _) = init_test(&fs, cx, server_cx).await;
     let (worktree, _) = project
         .update(cx, |project, cx| {
@@ -642,10 +737,150 @@ async fn test_read_project_directory_pages_and_versions(
         })
         .await
         .unwrap();
-    cx.run_until_parked();
-    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    let path = ProjectPath {
+        worktree_id: worktree.read_with(cx, |tree, _| tree.id()),
+        path: rel_path("file.txt").into(),
+    };
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path, cx))
+        .await
+        .unwrap();
+    let (buffer_id, old_version) = buffer.read_with(cx, |buffer, _| {
+        (
+            buffer.remote_id().to_proto(),
+            language::proto::serialize_version(&buffer.version()),
+        )
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "草稿 needle\n")], None, cx);
+    });
+    let request = buffer.read_with(cx, |buffer, _| proto::FindBufferMatches {
+        buffer: Some(proto::BufferVersion {
+            id: buffer_id,
+            version: language::proto::serialize_version(&buffer.version()),
+        }),
+        query: Some(proto::SearchQuery {
+            query: "needle".into(),
+            ..Default::default()
+        }),
+        start: "草稿 ".len() as u64,
+        end: "草稿 needle".len() as u64,
+    });
     let client = project.read_with(cx, |project, cx| {
         project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let result = client.request(request.clone()).await.unwrap();
+    assert!(!result.stale);
+    assert_eq!(result.buffer, request.buffer);
+    assert_eq!(result.matches.len(), 1);
+    buffer.read_with(cx, |buffer, _| {
+        let range = language::proto::deserialize_anchor_range(result.matches[0].clone()).unwrap();
+        assert_eq!(range.to_offset(buffer), "草稿 ".len().."草稿 needle".len());
+    });
+    let stale = client
+        .request(proto::FindBufferMatches {
+            buffer: Some(proto::BufferVersion {
+                id: buffer_id,
+                version: old_version,
+            }),
+            ..request
+        })
+        .await
+        .unwrap();
+    assert!(stale.stale);
+    assert!(stale.matches.is_empty());
+}
+
+#[gpui::test]
+async fn test_read_project_directory_pages_and_versions(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let mut project_files = serde_json::Map::new();
+    project_files.insert(
+        "nested".into(),
+        json!({ "deep.rs": "nested", ".zed": { "settings.json": r#"{"tab_size": 8}"# } }),
+    );
+    for number in 0..260 {
+        project_files.insert(format!("file{number}.rs"), json!("content"));
+    }
+    fs.insert_tree(path!("/project"), project_files.into())
+        .await;
+    let (project, _) = init_test(&fs, cx, server_cx).await;
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let added = client
+        .request(proto::AddWorktree {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            path: path!("/project").to_owned(),
+            visible: true,
+            directory_pages: true,
+        })
+        .await
+        .unwrap();
+    assert!(added.directory_pages);
+    let worktree_id = added.worktree_id;
+    cx.run_until_parked();
+    let worktree = project
+        .read_with(cx, |project, cx| {
+            project.worktree_for_id(project::WorktreeId::from_proto(worktree_id), cx)
+        })
+        .unwrap();
+    worktree.read_with(cx, |worktree, _| {
+        assert_eq!(worktree.snapshot().entry_count(), 1);
+    });
+    worktree.update(cx, |worktree, cx| {
+        worktree.enable_remote_directory_pages(cx)
+    });
+    cx.run_until_parked();
+    let has_nested_settings = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.global::<SettingsStore>()
+                .local_settings(project::WorktreeId::from_proto(worktree_id))
+                .any(|(path, _)| path.as_unix_str() == "nested")
+        })
+    };
+    assert!(!has_nested_settings(cx));
+    let directory_id = worktree.read_with(cx, |worktree, _| {
+        assert!(worktree.entry_for_path(rel_path("file2.rs")).is_some());
+        assert!(worktree.entry_for_path(rel_path("file259.rs")).is_none());
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/deep.rs"))
+                .is_none()
+        );
+        worktree.entry_for_path(rel_path("nested")).unwrap().id
+    });
+    let revealed = worktree
+        .update(cx, |worktree, cx| {
+            worktree
+                .load_project_path_entries(rel_path("nested/deep.rs").into(), cx)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    worktree.read_with(cx, |worktree, _| {
+        assert_eq!(
+            worktree.entry_for_id(revealed).unwrap().path.as_unix_str(),
+            "nested/deep.rs"
+        );
+    });
+    worktree
+        .update(cx, |worktree, cx| {
+            worktree.expand_entry(directory_id, cx).unwrap()
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(has_nested_settings(cx));
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/deep.rs"))
+                .is_some()
+        );
     });
     let request = proto::ReadProjectDirectory {
         worktree_id,
@@ -679,8 +914,18 @@ async fn test_read_project_directory_pages_and_versions(
     assert!(cached.unchanged);
     assert!(cached.children.is_empty());
 
-    fs.insert_file(path!("/project/new.rs"), b"new".to_vec()).await;
+    fs.insert_file(path!("/project/new.rs"), b"new".to_vec())
+        .await;
+    fs.insert_file(path!("/project/nested/later.rs"), b"later".to_vec())
+        .await;
     cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/later.rs"))
+                .is_some()
+        );
+    });
     let refreshed = client
         .request(proto::ReadProjectDirectory {
             after: Some(after),
@@ -692,6 +937,115 @@ async fn test_read_project_directory_pages_and_versions(
     assert!(refreshed.reset_cursor);
     assert_ne!(refreshed.version, first.version);
     assert_eq!(refreshed.children[0].path, "nested");
+
+    fs.rename(
+        Path::new(path!("/project/nested/later.rs")),
+        Path::new(path!("/project/moved.rs")),
+        fs::RenameOptions::default(),
+    )
+    .await
+    .unwrap();
+    fs.remove_file(
+        Path::new(path!("/project/nested/deep.rs")),
+        fs::RemoveOptions::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/later.rs"))
+                .is_none()
+        );
+        assert!(
+            worktree
+                .entry_for_path(rel_path("nested/deep.rs"))
+                .is_none()
+        );
+    });
+    let reopened = client
+        .request(proto::AddWorktree {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            path: path!("/project").to_owned(),
+            visible: true,
+            directory_pages: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.worktree_id, worktree_id);
+}
+
+#[gpui::test]
+async fn test_browser_directory_git_status_and_panel_subscription(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {},
+            "unopened": {"new.txt": "untracked"},
+        }),
+    )
+    .await;
+    fs.set_branch_name(Path::new(path!("/project/.git")), Some("main"));
+    fs.set_head_for_repo(Path::new(path!("/project/.git")), &[], "base");
+    let (project, _) = init_test(&fs, cx, server_cx).await;
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let response = client
+        .request(proto::AddWorktree {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            path: path!("/project").to_owned(),
+            visible: true,
+            directory_pages: true,
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let git_status_count = |cx: &mut TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let repositories = project.git_store().read(cx).repo_snapshots(cx);
+            assert_eq!(repositories.len(), 1);
+            repositories.values().next().unwrap().status().count()
+        })
+    };
+    assert_eq!(git_status_count(cx), 0);
+
+    let page = client
+        .request(proto::ReadProjectDirectory {
+            worktree_id: response.worktree_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let directory = page
+        .children
+        .iter()
+        .find(|entry| entry.path == "unopened")
+        .unwrap();
+    let summary = page
+        .statuses
+        .iter()
+        .find(|status| status.entry_id == directory.id)
+        .unwrap();
+    assert_eq!(summary.untracked, 1);
+
+    for view_open in [true, false] {
+        client
+            .send(proto::SetBrowserProjectView {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                git: Some(view_open),
+                diagnostics: None,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(git_status_count(cx), usize::from(view_open));
+    }
 }
 
 #[gpui::test]
@@ -721,7 +1075,11 @@ async fn test_find_project_files_uses_host_worktree(
         .await;
     cx.run_until_parked();
     worktree.read_with(cx, |worktree, _| {
-        assert!(worktree.entry_for_path(rel_path("engine/TrackGate.cpp")).is_none());
+        assert!(
+            worktree
+                .entry_for_path(rel_path("engine/TrackGate.cpp"))
+                .is_none()
+        );
     });
     let client = project.read_with(cx, |project, cx| {
         project.remote_client().unwrap().read(cx).proto_client()
@@ -5910,7 +6268,6 @@ async fn test_remote_log_streams_follow_aggregate_demand(
         }),
         "reconnecting must not replay streams without any remaining demand"
     );
-
 }
 
 #[gpui::test]
@@ -6192,9 +6549,8 @@ path_suffixes = ["cst"]
         .expect("open buffer");
     cx.run_until_parked();
 
-    let server_languages = headless.read_with(server_cx, |headless, _| {
-        headless.languages.language_names()
-    });
+    let server_languages =
+        headless.read_with(server_cx, |headless, _| headless.languages.language_names());
     assert!(
         server_languages.contains(&language::LanguageName::new("CustomLang")),
         "expected desktop extension language to be loaded before worktree/buffer open, got {server_languages:?}"
@@ -6285,7 +6641,11 @@ async fn test_browser_workspace_loads_full_project_settings_and_tasks(
         };
         let lang_settings = AllLanguageSettings::get(Some(location), cx);
         let cpp_servers = lang_settings
-            .language(Some(location), Some(&language::LanguageName::new("C++")), cx)
+            .language(
+                Some(location),
+                Some(&language::LanguageName::new("C++")),
+                cx,
+            )
             .customized_language_servers(&[
                 LanguageServerName::new_static("clangd"),
                 LanguageServerName::new_static("clice"),
@@ -6313,11 +6673,7 @@ async fn test_browser_workspace_loads_full_project_settings_and_tasks(
             })
     });
     let task_labels: Vec<String> = match tasks_task {
-        Some(task) => task
-            .await
-            .into_iter()
-            .map(|(_, task)| task.label)
-            .collect(),
+        Some(task) => task.await.into_iter().map(|(_, task)| task.label).collect(),
         None => Vec::new(),
     };
     assert!(
@@ -6399,10 +6755,16 @@ async fn test_browser_workspace_hot_reloads_user_settings_to_client(
     cx.run_until_parked();
 
     server_cx.update(|cx| {
-        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+        assert_eq!(
+            AllLanguageSettings::get_global(cx).defaults.tab_size.get(),
+            8
+        );
     });
     cx.update(|cx| {
-        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+        assert_eq!(
+            AllLanguageSettings::get_global(cx).defaults.tab_size.get(),
+            8
+        );
     });
 
     // Invalid JSON preserves previous valid setting and reports an error.
@@ -6412,10 +6774,16 @@ async fn test_browser_workspace_hot_reloads_user_settings_to_client(
     cx.run_until_parked();
 
     server_cx.update(|cx| {
-        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+        assert_eq!(
+            AllLanguageSettings::get_global(cx).defaults.tab_size.get(),
+            8
+        );
     });
     cx.update(|cx| {
-        assert_eq!(AllLanguageSettings::get_global(cx).defaults.tab_size.get(), 8);
+        assert_eq!(
+            AllLanguageSettings::get_global(cx).defaults.tab_size.get(),
+            8
+        );
     });
     assert!(
         errors.lock().unwrap().last().is_some_and(Option::is_some),
@@ -6542,8 +6910,9 @@ rev = "abc"
         })
         .await
         .unwrap();
-    let mut decoder =
-        async_compression::futures::bufread::GzipDecoder::new(grammar_response.gzipped_wasm.as_slice());
+    let mut decoder = async_compression::futures::bufread::GzipDecoder::new(
+        grammar_response.gzipped_wasm.as_slice(),
+    );
     let mut decompressed = Vec::new();
     decoder.read_to_end(&mut decompressed).await.unwrap();
     assert_eq!(decompressed, raw_wasm);

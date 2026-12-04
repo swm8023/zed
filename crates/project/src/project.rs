@@ -400,6 +400,7 @@ pub enum Event {
         server_id: Option<LanguageServerId>,
     },
     RevealInProjectPanel(ProjectEntryId),
+    RevealInProjectPanelPath(ProjectPath),
     SnippetEdit(BufferId, Vec<(lsp::Range, Snippet)>),
     ExpandedAllForEntry(WorktreeId, ProjectEntryId),
     EntryRenamed {
@@ -4194,6 +4195,125 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> SearchResults<SearchResult> {
         self.search_impl(query, cx).results(cx)
+    }
+
+    pub fn set_browser_project_view(
+        &mut self,
+        git: Option<bool>,
+        diagnostics: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(target_family = "wasm")
+            && let Some(client) = &self.remote_client
+        {
+            if diagnostics == Some(false) {
+                self.lsp_store
+                    .update(cx, |store, _| store.reset_browser_diagnostic_summaries());
+            }
+            client
+                .read(cx)
+                .proto_client()
+                .send(proto::SetBrowserProjectView {
+                    project_id: REMOTE_SERVER_PROJECT_ID,
+                    git,
+                    diagnostics,
+                })
+                .log_err();
+        }
+    }
+
+    pub fn read_project_search_context_on_host(
+        &self,
+        mut request: proto::ReadProjectSearchContext,
+        cx: &App,
+    ) -> Task<Result<proto::ReadProjectSearchContextResponse>> {
+        let Some(remote) = self.remote_client.as_ref() else {
+            return Task::ready(Err(anyhow!("Missing project host")));
+        };
+        request.project_id = REMOTE_SERVER_PROJECT_ID;
+        let client = remote.read(cx).proto_client();
+        cx.background_spawn(async move { client.request(request).await })
+    }
+
+    pub fn replace_project_search_matches_on_host(
+        &mut self,
+        query: &SearchQuery,
+        replacement: String,
+        files: Vec<proto::ProjectSearchReplacement>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProjectTransaction>> {
+        let Some(remote) = self.remote_client.as_ref() else {
+            return Task::ready(Err(anyhow!("Missing project host")));
+        };
+        let client = remote.read(cx).proto_client();
+        let guard = self.retain_remotely_created_models(cx);
+        let request = proto::ReplaceProjectSearchMatches {
+            project_id: REMOTE_SERVER_PROJECT_ID,
+            query: Some(query.to_proto()),
+            replacement,
+            files,
+        };
+        let buffer_store = self.buffer_store.clone();
+        cx.spawn(async move |_, cx| {
+            let response = client.request(request).await?;
+            let transaction = response
+                .transaction
+                .context("Missing search replacement transaction")?;
+            let transaction = buffer_store
+                .update(cx, |store, cx| {
+                    store.deserialize_project_transaction(transaction, false, cx)
+                })
+                .await;
+            drop(guard);
+            transaction
+        })
+    }
+
+    pub fn search_previews_on_host(
+        &self,
+        query: &SearchQuery,
+        cx: &App,
+    ) -> Option<SearchResults<Result<proto::ProjectSearchPreviewBatch>>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1 << 63);
+        let client = self.remote_client.as_ref()?.read(cx).proto_client();
+        let handle = NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed);
+        let query = query.to_proto();
+        let (sender, rx) = async_channel::bounded(2);
+        let task_handle = cx.background_spawn(async move {
+            let _cancel = util::defer({
+                let client = client.clone();
+                move || {
+                    client
+                        .send(proto::FindSearchCandidatesCancelled {
+                            project_id: REMOTE_SERVER_PROJECT_ID,
+                            handle,
+                        })
+                        .log_err();
+                }
+            });
+            let mut stream = match client
+                .request_stream(proto::SearchProjectPreviews {
+                    project_id: REMOTE_SERVER_PROJECT_ID,
+                    handle,
+                    query: Some(query),
+                })
+                .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    sender.send(Err(error)).await.log_err();
+                    return;
+                }
+            };
+            while let Some(chunk) = stream.next().await {
+                if sender.send(chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Some(SearchResults { task_handle, rx })
     }
 
     pub fn request_lsp<R: LspCommand>(

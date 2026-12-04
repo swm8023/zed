@@ -81,7 +81,7 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
     open_file_permalink,
 };
-use worktree::CreatedEntry;
+use worktree::{CreatedEntry, DirectoryPageOptions};
 use zed_actions::{
     project_panel::{Toggle, ToggleFocus},
     workspace::OpenWithSystem,
@@ -137,6 +137,20 @@ impl State {
     }
 }
 
+pub struct BrowserDirectoryExpansion {
+    paths: HashMap<String, Vec<String>>,
+    save: fn(&str),
+}
+
+impl gpui::Global for BrowserDirectoryExpansion {}
+
+impl BrowserDirectoryExpansion {
+    pub fn new(saved: &str, save: fn(&str)) -> Self {
+        let paths = serde_json::from_str(saved).unwrap_or_default();
+        Self { paths, save }
+    }
+}
+
 pub struct ProjectPanel {
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
@@ -166,6 +180,9 @@ pub struct ProjectPanel {
     previous_drag_position: Option<Point<Pixels>>,
     sticky_items_count: usize,
     last_reported_update: Instant,
+    browser_directories_initialized: HashSet<WorktreeId>,
+    browser_directories_restoring: HashSet<WorktreeId>,
+    browser_recursive_expansion: HashMap<WorktreeId, HashMap<Arc<RelPath>, bool>>,
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     state: State,
@@ -770,6 +787,10 @@ impl ProjectPanel {
                             cx.emit(PanelEvent::Activate);
                         }
                     }
+                    project::Event::RevealInProjectPanelPath(path) => {
+                        this.reveal_remote_project_path(path.clone(), window, cx);
+                        cx.emit(PanelEvent::Activate);
+                    }
                     project::Event::ActivateProjectPanel => {
                         cx.emit(PanelEvent::Activate);
                     }
@@ -792,6 +813,9 @@ impl ProjectPanel {
                     }
                     project::Event::WorktreeRemoved(id) => {
                         this.state.expanded_dir_ids.remove(id);
+                        this.browser_recursive_expansion.remove(id);
+                        this.browser_directories_restoring.remove(id);
+                        this.browser_directories_initialized.remove(id);
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -914,6 +938,9 @@ impl ProjectPanel {
                 previous_drag_position: None,
                 sticky_items_count: 0,
                 last_reported_update: Instant::now(),
+                browser_directories_initialized: Default::default(),
+                browser_directories_restoring: Default::default(),
+                browser_recursive_expansion: Default::default(),
                 state: State {
                     max_width_item_index: None,
                     edit_state: None,
@@ -1542,7 +1569,8 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let worktree = worktree.read(cx);
+        let worktree_entity = worktree;
+        let worktree = worktree_entity.read(cx);
         if let Some(folded_ancestors) = self.state.ancestors.get_mut(&entry.id)
             && folded_ancestors.current_ancestor_depth + 1 < folded_ancestors.max_ancestor_depth()
         {
@@ -1564,6 +1592,15 @@ impl ProjectPanel {
             match expanded_dir_ids.binary_search(&entry_id) {
                 Ok(ix) if entry.is_dir() => {
                     expanded_dir_ids.remove(ix);
+                    let collapsed_path = entry.path.clone();
+                    if let Some(expansion) = self.browser_recursive_expansion.get_mut(&worktree_id)
+                    {
+                        expansion.retain(|path, _| !path.starts_with(&collapsed_path));
+                        expansion.insert(collapsed_path.clone(), false);
+                    }
+                    worktree_entity.update(cx, |worktree, _| {
+                        worktree.pause_directory_pages(&collapsed_path);
+                    });
                     self.selection = Some(SelectedEntry {
                         worktree_id,
                         entry_id,
@@ -1642,8 +1679,10 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) {
         for (worktree_id, root_id) in roots {
-            self.expand_all_for_entry(worktree_id, root_id, cx);
-            self.synchronously_expand_all_directories_internal(worktree_id, root_id, cx);
+            if !self.expand_browser_directory_tree(worktree_id, root_id, cx) {
+                self.expand_all_for_entry(worktree_id, root_id, cx);
+                self.synchronously_expand_all_directories_internal(worktree_id, root_id, cx);
+            }
         }
 
         self.update_visible_entries(None, false, false, window, cx);
@@ -1691,8 +1730,12 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.expand_all_for_entry(worktree_id, entry_id, cx);
-        self.synchronously_expand_all_directories(worktree_id, entry_id, window, cx);
+        if self.expand_browser_directory_tree(worktree_id, entry_id, cx) {
+            self.update_visible_entries(None, false, false, window, cx);
+        } else {
+            self.expand_all_for_entry(worktree_id, entry_id, cx);
+            self.synchronously_expand_all_directories(worktree_id, entry_id, window, cx);
+        }
     }
 
     fn expand_selected_entry_and_children(
@@ -1779,6 +1822,22 @@ impl ProjectPanel {
                 match expanded_dir_ids.binary_search(&entry_id) {
                     Ok(ix) => {
                         expanded_dir_ids.remove(ix);
+                        if let Some(worktree) = project.worktree_for_id(worktree_id, cx) {
+                            worktree.update(cx, |worktree, _| {
+                                if let Some(entry) = worktree.entry_for_id(entry_id) {
+                                    let path = entry.path.clone();
+                                    if let Some(expansion) =
+                                        self.browser_recursive_expansion.get_mut(&worktree_id)
+                                    {
+                                        expansion.retain(|expanded_path, _| {
+                                            !expanded_path.starts_with(&path)
+                                        });
+                                        expansion.insert(path.clone(), false);
+                                    }
+                                    worktree.pause_directory_pages(&path);
+                                }
+                            });
+                        }
                     }
                     Err(ix) => {
                         project.expand_entry(worktree_id, entry_id, cx);
@@ -1806,13 +1865,56 @@ impl ProjectPanel {
                     self.collapse_all_for_entry(worktree_id, entry_id, cx);
                 }
                 Err(_ix) => {
-                    self.expand_all_for_entry(worktree_id, entry_id, cx);
+                    if !self.expand_browser_directory_tree(worktree_id, entry_id, cx) {
+                        self.expand_all_for_entry(worktree_id, entry_id, cx);
+                    }
                 }
             }
             self.update_visible_entries(Some((worktree_id, entry_id)), false, false, window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
+    }
+
+    fn expand_browser_directory_tree(
+        &mut self,
+        worktree_id: WorktreeId,
+        entry_id: ProjectEntryId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return false;
+        };
+        let tree = worktree.read(cx);
+        if !tree.uses_remote_directory_pages() {
+            return false;
+        }
+        let Some(entry) = tree.entry_for_id(entry_id).filter(|entry| entry.is_dir()) else {
+            return true;
+        };
+        let root = entry.path.clone();
+        let expansion = self
+            .browser_recursive_expansion
+            .entry(worktree_id)
+            .or_default();
+        expansion.retain(|path, _| !path.starts_with(&root));
+        expansion.insert(root, true);
+        self.expand_entry(worktree_id, entry_id, cx);
+        true
+    }
+
+    fn recursively_expand_visible_directory(
+        &self,
+        worktree_id: WorktreeId,
+        path: &RelPath,
+    ) -> bool {
+        self.browser_recursive_expansion
+            .get(&worktree_id)
+            .is_some_and(|expansion| {
+                path.ancestors()
+                    .find_map(|path| expansion.get(path).copied())
+                    .unwrap_or(false)
+            })
     }
 
     fn expand_all_for_entry(
@@ -1859,6 +1961,18 @@ impl ProjectPanel {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) {
+        if let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx)
+            && let Some(path) = worktree
+                .read(cx)
+                .entry_for_id(entry_id)
+                .map(|entry| entry.path.clone())
+        {
+            if let Some(expansion) = self.browser_recursive_expansion.get_mut(&worktree_id) {
+                expansion.retain(|expanded_path, _| !expanded_path.starts_with(&path));
+                expansion.insert(path.clone(), false);
+            }
+            worktree.update(cx, |tree, _| tree.pause_directory_pages(&path));
+        }
         self.project.update(cx, |project, cx| {
             if let Some((worktree, expanded_dir_ids)) = project
                 .worktree_for_id(worktree_id, cx)
@@ -4605,6 +4719,106 @@ impl ProjectPanel {
         }
     }
 
+    fn remember_browser_directory_expansion(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(storage) = cx.try_global::<BrowserDirectoryExpansion>() else {
+            return;
+        };
+        let tree = worktree.read(cx);
+        if tree.is_local() || !tree.root_entry().is_some_and(|entry| entry.is_dir()) {
+            return;
+        }
+        let id = tree.id();
+        let key = tree.abs_path().to_string_lossy().into_owned();
+        if self.browser_directories_initialized.insert(id)
+            && let Some(saved) = storage.paths.get(&key)
+        {
+            self.browser_directories_restoring.insert(id);
+            let worktree = worktree.clone();
+            let saved = saved
+                .iter()
+                .take(128)
+                .filter_map(|path| RelPath::from_unix_str(path).ok().map(Arc::<RelPath>::from))
+                .collect::<Vec<_>>();
+            cx.spawn_in(window, async move |panel, cx| {
+                let mut expanded = Vec::new();
+                for path in saved {
+                    let entry = worktree.read_with(cx, |worktree, _| {
+                        worktree
+                            .entry_for_path(&path)
+                            .filter(|entry| entry.is_dir())
+                            .map(|entry| entry.id)
+                    });
+                    let entry = match entry {
+                        Some(entry) => Some(entry),
+                        None => {
+                            let task = worktree.update(cx, |worktree, cx| {
+                                worktree.load_project_path_entries(path, cx)
+                            });
+                            match task {
+                                Some(task) => task.await.ok(),
+                                None => None,
+                            }
+                        }
+                    };
+                    if let Some(entry) = entry {
+                        worktree.update(cx, |worktree, cx| {
+                            if let Some(page) = worktree.expand_entry(entry, cx) {
+                                page.detach_and_log_err(cx);
+                            }
+                        });
+                        expanded.push(entry);
+                    }
+                }
+                expanded.sort_unstable();
+                expanded.dedup();
+                panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel.browser_directories_restoring.remove(&id);
+                        if panel.project.read(cx).worktree_for_id(id, cx).is_some() {
+                            panel.state.expanded_dir_ids.insert(id, expanded);
+                            panel.update_visible_entries(None, false, false, window, cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            })
+            .detach();
+            return;
+        }
+        if self.browser_directories_restoring.contains(&id) {
+            return;
+        }
+        let Some(expanded) = self.state.expanded_dir_ids.get(&id) else {
+            return;
+        };
+        let mut paths = expanded
+            .iter()
+            .filter_map(|entry| tree.entry_for_id(*entry))
+            .filter(|entry| entry.is_dir())
+            .map(|entry| entry.path.as_unix_str().to_owned())
+            .collect::<Vec<_>>();
+        paths.sort_unstable_by(|a, b| {
+            a.matches('/')
+                .count()
+                .cmp(&b.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        paths.truncate(128);
+        if storage.paths.get(&key) != Some(&paths) {
+            cx.update_global(|storage: &mut BrowserDirectoryExpansion, _| {
+                storage.paths.insert(key, paths);
+                if let Some(data) = serde_json::to_string(&storage.paths).log_err() {
+                    (storage.save)(&data);
+                }
+            });
+        }
+    }
+
     fn update_visible_entries(
         &mut self,
         new_selected_entry: Option<(WorktreeId, ProjectEntryId)>,
@@ -4614,7 +4828,22 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        let settings = ProjectPanelSettings::get_global(cx);
+        let settings = *ProjectPanelSettings::get_global(cx);
+        if cfg!(target_family = "wasm") {
+            let options = DirectoryPageOptions {
+                hide_ignored: settings.hide_gitignore,
+                hide_hidden: settings.hide_hidden,
+                sort_mode: settings.sort_mode,
+                sort_order: settings.sort_order,
+            };
+            let worktrees: Vec<_> = self.project.read(cx).visible_worktrees(cx).collect();
+            for worktree in worktrees {
+                worktree.update(cx, |worktree, cx| {
+                    worktree.set_directory_page_options(options, cx)
+                });
+                self.remember_browser_directory_expansion(&worktree, window, cx);
+            }
+        }
         let auto_collapse_dirs = settings.auto_fold_dirs;
         let hide_gitignore = settings.hide_gitignore;
         let sort_mode = settings.sort_mode;
@@ -7185,15 +7414,43 @@ impl ProjectPanel {
         let is_marked = self.marked_entries.contains(&selection);
         let is_selected = self.selection == Some(selection);
 
-        let diagnostic_severity = self
-            .diagnostics
-            .get(&(worktree_id, entry.path.clone()))
-            .cloned();
-
-        let diagnostic_count = self
-            .diagnostic_counts
-            .get(&(worktree_id, entry.path.clone()))
-            .copied();
+        let (diagnostic_severity, diagnostic_count) = if let Some(status) = self
+            .project
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .and_then(|worktree| worktree.read(cx).browser_entry_status(entry.id))
+        {
+            let settings = ProjectPanelSettings::get_global(cx);
+            let errors = if settings.show_diagnostics == ShowDiagnostics::Off {
+                0
+            } else {
+                status.error_count
+            };
+            let warnings = if settings.show_diagnostics == ShowDiagnostics::All {
+                status.warning_count
+            } else {
+                0
+            };
+            let severity = if errors > 0 {
+                Some(DiagnosticSeverity::ERROR)
+            } else if warnings > 0 {
+                Some(DiagnosticSeverity::WARNING)
+            } else {
+                None
+            };
+            let count = (settings.diagnostic_badges && entry.is_file() && severity.is_some())
+                .then_some(DiagnosticCount {
+                    error_count: errors,
+                    warning_count: warnings,
+                });
+            (severity, count)
+        } else {
+            let path = (worktree_id, entry.path.clone());
+            (
+                self.diagnostics.get(&path).copied(),
+                self.diagnostic_counts.get(&path).copied(),
+            )
+        };
 
         let diagnostic_mark = if icon.is_some() || chevron.is_some() {
             entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity).map(
@@ -7268,6 +7525,44 @@ impl ProjectPanel {
 
         dispatch_context.add(identifier);
         dispatch_context
+    }
+
+    fn reveal_remote_project_path(
+        &mut self,
+        path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.project.read(cx).worktree_for_id(path.worktree_id, cx) else {
+            return;
+        };
+        let Some(task) = worktree.update(cx, |worktree, cx| {
+            worktree.load_project_path_entries(path.path.clone(), cx)
+        }) else {
+            return;
+        };
+        cx.spawn_in(window, async move |panel, cx| {
+            let selected = task.await?;
+            worktree.update(cx, |worktree, cx| {
+                let ancestors: Vec<_> = path
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .filter_map(|path| worktree.entry_for_path(path))
+                    .map(|entry| entry.id)
+                    .collect();
+                for id in ancestors {
+                    if let Some(page) = worktree.expand_entry(id, cx) {
+                        page.detach_and_log_err(cx);
+                    }
+                }
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                panel.reveal_entry(panel.project.clone(), selected, false, window, cx)
+            })??;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn reveal_entry(
@@ -7765,6 +8060,7 @@ impl Render for ProjectPanel {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
                                     this.rendered_entries_len = range.end - range.start;
                                     let mut items = Vec::with_capacity(this.rendered_entries_len);
+                                    let mut expand_visible = Vec::new();
                                     let marked_selections: Arc<[SelectedEntry]> =
                                         Arc::from(this.marked_entries.clone());
                                     this.for_each_visible_entry(
@@ -7772,6 +8068,33 @@ impl Render for ProjectPanel {
                                         window,
                                         cx,
                                         &mut |id, details, window, cx| {
+                                            if cfg!(target_family = "wasm")
+                                                && let Some(worktree) = this
+                                                    .project
+                                                    .read(cx)
+                                                    .worktree_for_id(details.worktree_id, cx)
+                                            {
+                                                worktree.update(cx, |worktree, cx| {
+                                                    worktree.prefetch_directory_page_after(
+                                                        &details.path,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                            if !details.is_expanded
+                                                && !details.is_ignored
+                                                && details.kind.is_dir()
+                                                && this.recursively_expand_visible_directory(
+                                                    details.worktree_id,
+                                                    &details.path,
+                                                )
+                                            {
+                                                expand_visible.push((
+                                                    details.worktree_id,
+                                                    id,
+                                                    details.path.clone(),
+                                                ));
+                                            }
                                             items.push(this.render_entry(
                                                 id,
                                                 details,
@@ -7781,6 +8104,32 @@ impl Render for ProjectPanel {
                                             ));
                                         },
                                     );
+                                    if !expand_visible.is_empty() {
+                                        cx.defer_in(window, move |panel, window, cx| {
+                                            let mut changed = false;
+                                            for (worktree, id, path) in expand_visible {
+                                                if panel.recursively_expand_visible_directory(
+                                                    worktree, &path,
+                                                ) && panel
+                                                    .state
+                                                    .expanded_dir_ids
+                                                    .get(&worktree)
+                                                    .is_some_and(|expanded| {
+                                                        expanded.binary_search(&id).is_err()
+                                                    })
+                                                {
+                                                    panel.state.unfolded_dir_ids.insert(id);
+                                                    panel.expand_entry(worktree, id, cx);
+                                                    changed = true;
+                                                }
+                                            }
+                                            if changed {
+                                                panel.update_visible_entries(
+                                                    None, false, false, window, cx,
+                                                );
+                                            }
+                                        });
+                                    }
                                     items
                                 })
                             })

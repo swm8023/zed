@@ -200,6 +200,7 @@ async fn verify_git(worktree: &Path, fixture_dir: &Path, head: &str, blob: &str)
             project_id,
             path: worktree.to_str().context("UTF-8 checkout")?.to_owned(),
             visible: true,
+            directory_pages: false,
         }))
         .await?;
     let Payload::AddWorktreeResponse(opened_worktree) = response else {

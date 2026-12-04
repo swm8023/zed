@@ -39,18 +39,17 @@
 
 **文件** `crates/file_finder/src/file_finder.rs`、`crates/project/src/project.rs`、`crates/project/src/project_search.rs`、`crates/remote_server/src/headless_project.rs`、`crates/proto/proto/zed.proto`。
 
-- [ ] 在只有根页的工作区搜索深层同名文件。断言可以按路径区分并直接打开，结果上限和索引状态可观察。记录现有文件查找依赖客户端快照的基线。
+- [x] 在稀疏投影中从 Hub 搜到未同步的深层同名路径。C7 实测按完整路径找到并打开 `Actor.cpp`，抓包确认正文在回车后才请求。
 - [x] 提供可取消且有条数和字节上限的 Web 查询。在后台使用现有 `PathMatchCandidateSet` 和 `fuzzy_nucleo` 排序，响应带工作树、相对路径、高亮位置与分值。现有发行版按预期拒绝新 RPC，新增的 `test_find_project_files_uses_host_worktree` 通过。
 - [x] 接入 File Finder 的 Web 远程分支，沿用解析行列、最近项与选中行为。新查询替换旧查询，同时保持授权及项目筛选。Windows `cargo check -p file_finder` 通过。
-- [ ] 用 `cargo test -p file_finder --lib` 和本地 Edge 查找并打开未展开文件，再 checkpoint。
-  当前基线的测试代码引用已移除的 `Match::Channel`，导致测试套件编译失败。该引用已在基线 `66e986bbd7` 核实，聚焦的 Hub 查询测试可以独立执行。
+- [x] `cargo test -p file_finder --lib` 的 93 项用例通过。移除了基线测试辅助函数中两处已不存在的 `Match::Channel` 分支。
 
 ## 4. 项目搜索流式返回预览
 
 **文件** `crates/proto/proto/buffer.proto`、`crates/proto/proto/zed.proto`、`crates/project/src/project_search.rs`、`crates/remote_server/src/headless_project.rs`、`crates/search/src/search_panel.rs`、`crates/search/src/project_search.rs`。
 
-- [ ] 对大文件与同名文件采集项目搜索消息，断言预览期没有 `CreateBufferForPeer` 正文且命中位置准确，记录现有搜索会发送缓冲区的基线。
-- [ ] 在 Hub 使用现有 `SearchQuery` 计算匹配，按请求流式发送路径、版本、命中范围和受限上下文。提供取消、继续读取上下文和版本验证的替换操作。
+- [x] 对 130 KB 以上的测试文件验证命中坐标和受限预览，核对预览期未共享正文。旧搜索入口从 `FindSearchCandidates` 共享缓冲区，并在客户端匹配。
+- [x] Hub 使用现有 `SearchQuery` 流式发送路径、内容版本与命中预览。支持取消、按需读取相邻行、拒绝过期命中，以及产生未保存事务的替换。
 - [ ] 将 Search 侧栏和搜索编辑页接到结果流。点开结果时请求正文并定位。结果过期时重新匹配或反馈冲突。
 - [ ] 运行 `cargo test -p search --lib` 中的项目搜索和侧栏测试，并在 Edge 检查取消、多行、中文、CRLF 与替换，再 checkpoint。
 
@@ -58,7 +57,7 @@
 
 **文件** `crates/proto/proto/buffer.proto`、`crates/project/src/buffer_store.rs`、`crates/remote_server/src/headless_project.rs`、`crates/editor/src/items.rs`、`crates/search/src/buffer_search.rs`。
 
-- [ ] 对带未保存改动的远程文件验证服务器返回范围生效，晚到的旧编辑版本或旧查询不能覆盖新高亮。对照现有浏览器匹配路径。
+- [x] 远程文件测试使用含中文的未保存内容和选区，验证返回范围并拒绝过期编辑版本。C7 浏览器抓包确认 `Ctrl+F` 请求由 Hub 计算。
 - [ ] 加入带缓冲区 ID、编辑版本、选区和查询选项的请求。在 Hub 等待所需版本后匹配，限制消息体积并支持取消。浏览器校验版本，沿用编辑器导航、范围高亮和替换动作。
 - [ ] 验证替换、撤销、离线提示和连接恢复后的草稿查找，运行 `cargo test -p search --lib buffer_search` 及 Web 检查，再 checkpoint。
 
@@ -77,3 +76,15 @@
 - [ ] 用 C7 和浏览器 3 Mbps 截取冷暖启动、目录展开、后台静置、查找、恢复标签、连接续接的实际时间和字节。确认热缓存首屏工作树消息不超过 128 KiB，随后只随请求和目录变更增长。分别记录 WASM、SQLite、项目设置、正文、Git 和诊断的流量。
 - [ ] 覆盖 Hub 重启、权限撤销、两个 Web 标签、桌面和 SSH，并按实际交付结果更新项目面板和查找文档。对照每条规格验收保存真实证据。
 - [ ] 对两个仓库执行 Git finalize，核对对应远端提交。
+
+## 本地验证记录
+
+- Windows 聚焦测试通过，覆盖稀疏工作树的根页和子目录、游标版本、配置继承、索引文件查找、流式预览、过期命中拒绝替换、未保存替换和带选区的文件内查找。
+- WheelMaker 的 Hub、Gateway、Registry 和共享 Zed 包的聚焦 Go 用例通过，包括同一 Hub 进程续接、并发连接拒绝、授权边界和过期回收。
+- C7 本地 Edge 模拟 3 Mbps。缓存预热后的两轮，编辑器在 1.47 到 1.63 秒可用，可操作的根目录在 1.62 到 1.75 秒到达，首屏工作树数据约 3.2 KB。基线为约 39.85 MB 的全量工作树，其中最后一帧约 124 秒到达。
+- 冷启动两轮为 20.95 到 24.37 秒，主 WASM 下行约 7.16 MB，热缓存该文件下行为 0 B。项目设置由约 389 KB 降到 2.7 KB。最终查找回合，精确路径在输入后约 170 毫秒出现，回车后才请求约 231 KB 的 `Actor.cpp` 缓冲区。
+- 配对的第六轮预览中，冷启动编辑器 21.20 秒、首屏目录 21.39 秒，主 WASM 实际下行 7.185 MB。热缓存编辑器 2.27 秒、首屏目录 2.73 秒，主 WASM 下行 0 B。首屏工作树元数据和目录页合计 2504 字节。
+- 第六轮 C7 检测到已缓存目录在相同版本时由 Hub 返回 111 字节验证响应。完整页面刷新的同进程恢复约 2.69 秒，并恢复了活动文件。刷新过程中如果目录版本变化，浏览器重新读取对应页。握手变更同时通过两项远程协议测试。
+- 隔离浏览器项目中的两个 CRLF 文件含中文和共同的搜索文本。项目搜索收到两条预览和零个正文共享消息。刷新复用目录缓存，只打开 `second.cs`。切换标签后才打开 `first.cpp`。
+- 最后一版 Hub 聚焦测试的 5 项用例通过，包括跨目录移动与删除、按路径定位、Git 状态摘要和打开/关闭 Git 视图、文件名查询、项目搜索版本校验以及当前缓冲区范围查找。
+- 以上为本地仿真链路的应用层抓包。点击文件与编辑相关操作另计，C7 的真实远端带宽与部署状态未参与测试。

@@ -1,10 +1,10 @@
 use anyhow::Context as _;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use dap::adapters::DebugAdapterName;
 use fs::Fs;
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
-use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
+use gpui::{App, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
 use paths::{
     EDITORCONFIG_NAME, debug_task_file_name, local_debug_file_relative_path,
@@ -738,6 +738,7 @@ pub struct SettingsObserver {
     mode: SettingsObserverMode,
     restrict_project_settings: bool,
     downstream_client: Option<AnyProtoClient>,
+    browser_settings_paths: Option<HashMap<WorktreeId, HashSet<Arc<RelPath>>>>,
     worktree_store: Entity<WorktreeStore>,
     project_id: u64,
     task_store: Entity<TaskStore>,
@@ -871,6 +872,7 @@ impl SettingsObserver {
             restrict_project_settings: false,
             mode: SettingsObserverMode::Local(fs.clone()),
             downstream_client: None,
+            browser_settings_paths: None,
             _trusted_worktrees_watcher,
             pending_local_settings: HashMap::default(),
             _user_settings_watcher: None,
@@ -941,6 +943,7 @@ impl SettingsObserver {
             restrict_project_settings: false,
             mode: SettingsObserverMode::Remote { via_collab },
             downstream_client: None,
+            browser_settings_paths: None,
             project_id: REMOTE_SERVER_PROJECT_ID,
             _trusted_worktrees_watcher: None,
             pending_local_settings: HashMap::default(),
@@ -959,6 +962,97 @@ impl SettingsObserver {
         }
     }
 
+    pub fn scope_browser_settings(&mut self) {
+        self.browser_settings_paths
+            .get_or_insert_with(HashMap::default);
+    }
+
+    pub fn reset_browser_settings_paths(&mut self, worktree_id: WorktreeId) {
+        if let Some(paths) = &mut self.browser_settings_paths {
+            paths.remove(&worktree_id);
+        }
+    }
+
+    pub fn observe_browser_settings_path(
+        &mut self,
+        worktree_id: WorktreeId,
+        directory: &RelPath,
+        cx: &App,
+    ) {
+        let Some(paths) = &mut self.browser_settings_paths else {
+            return;
+        };
+        let paths = paths.entry(worktree_id).or_default();
+        if !paths.insert(Arc::from(directory)) {
+            return;
+        }
+        let Some(client) = &self.downstream_client else {
+            return;
+        };
+        let new_scope = |path: &RelPath| {
+            directory.starts_with(path)
+                && !paths
+                    .iter()
+                    .any(|observed| observed.as_ref() != directory && observed.starts_with(path))
+        };
+        let store = cx.global::<SettingsStore>();
+        for (path, content) in store.local_settings(worktree_id) {
+            if new_scope(&path)
+                && let Some(content) = serde_json::to_string(&content).log_err()
+            {
+                client
+                    .send(proto::UpdateWorktreeSettings {
+                        project_id: self.project_id,
+                        worktree_id: worktree_id.to_proto(),
+                        path: path.as_unix_str().to_owned(),
+                        content: Some(content),
+                        kind: Some(proto::LocalSettingsKind::Settings.into()),
+                        outside_worktree: Some(false),
+                    })
+                    .log_err();
+            }
+        }
+        for (path, content, _) in store
+            .editorconfig_store
+            .read(cx)
+            .local_editorconfig_settings(worktree_id)
+        {
+            let send = match &path {
+                LocalSettingsPath::InWorktree(path) => new_scope(path),
+                LocalSettingsPath::OutsideWorktree(_) => paths.len() == 1,
+            };
+            if send {
+                client
+                    .send(proto::UpdateWorktreeSettings {
+                        project_id: self.project_id,
+                        worktree_id: worktree_id.to_proto(),
+                        path: path.to_proto(),
+                        content: Some(content.to_owned()),
+                        kind: Some(proto::LocalSettingsKind::Editorconfig.into()),
+                        outside_worktree: Some(path.is_outside_worktree()),
+                    })
+                    .log_err();
+            }
+        }
+    }
+
+    fn should_forward_settings(
+        &self,
+        worktree_id: WorktreeId,
+        settings_path: &LocalSettingsPath,
+    ) -> bool {
+        self.browser_settings_paths.as_ref().is_none_or(|paths| {
+            paths.get(&worktree_id).is_some_and(|observed| {
+                observed.iter().any(|directory| match settings_path {
+                    LocalSettingsPath::InWorktree(settings_path) => {
+                        directory.starts_with(settings_path)
+                    }
+                    LocalSettingsPath::OutsideWorktree(_) => true,
+                })
+            })
+        })
+    }
+
     pub fn shared(
         &mut self,
         project_id: u64,
@@ -972,6 +1066,12 @@ impl SettingsObserver {
         for worktree in self.worktree_store.read(cx).worktrees() {
             let worktree_id = worktree.read(cx).id().to_proto();
             for (path, content) in store.local_settings(worktree.read(cx).id()) {
+                if !self.should_forward_settings(
+                    worktree.read(cx).id(),
+                    &LocalSettingsPath::InWorktree(path.clone()),
+                ) {
+                    continue;
+                }
                 let content = serde_json::to_string(&content).unwrap();
                 downstream_client
                     .send(proto::UpdateWorktreeSettings {
@@ -991,6 +1091,9 @@ impl SettingsObserver {
                 .read(cx)
                 .local_editorconfig_settings(worktree.read(cx).id())
             {
+                if !self.should_forward_settings(worktree.read(cx).id(), &path) {
+                    continue;
+                }
                 downstream_client
                     .send(proto::UpdateWorktreeSettings {
                         project_id,
@@ -1086,6 +1189,7 @@ impl SettingsObserver {
                 })
                 .detach(),
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                self.reset_browser_settings_paths(*worktree_id);
                 cx.update_global::<SettingsStore, _>(|store, cx| {
                     store.clear_local_settings(*worktree_id, cx).log_err();
                 });
@@ -1451,7 +1555,9 @@ impl SettingsObserver {
                 }
             };
 
-            if let Some(downstream_client) = &self.downstream_client {
+            if let Some(downstream_client) = &self.downstream_client
+                && self.should_forward_settings(worktree_id, &directory_path)
+            {
                 downstream_client
                     .send(proto::UpdateWorktreeSettings {
                         project_id: self.project_id,

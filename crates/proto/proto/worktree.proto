@@ -36,6 +36,7 @@ message AddWorktree {
   string path = 1;
   uint64 project_id = 2;
   bool visible = 3;
+  bool directory_pages = 4;
 }
 
 message AddWorktreeResponse {
@@ -43,6 +44,7 @@ message AddWorktreeResponse {
   string canonicalized_path = 2;
   optional string root_repo_common_dir = 3;
   bool root_repo_is_linked_worktree = 4;
+  bool directory_pages = 5;
 }
 
 message RemoveWorktree {
@@ -121,6 +123,49 @@ message ReadProjectDirectoryResponse {
   bool unchanged = 4;
   optional string next_after = 5;
   bool reset_cursor = 6;
+  repeated ProjectDirectoryEntryStatus statuses = 7;
+}
+
+message ProjectDirectoryEntryStatus {
+  uint64 entry_id = 1;
+  uint32 index_added = 2;
+  uint32 index_modified = 3;
+  uint32 index_deleted = 4;
+  uint32 worktree_added = 5;
+  uint32 worktree_modified = 6;
+  uint32 worktree_deleted = 7;
+  uint32 conflict = 8;
+  uint32 untracked = 9;
+  uint32 git_count = 10;
+  uint32 error_count = 11;
+  uint32 warning_count = 12;
+}
+
+message SetBrowserProjectView {
+  uint64 project_id = 1;
+  optional bool git = 2;
+  optional bool diagnostics = 3;
+}
+
+message ReadProjectPathEntries {
+  uint64 worktree_id = 1;
+  string path = 2;
+}
+
+message ReadProjectPathEntriesResponse {
+  repeated Entry entries = 1;
+}
+
+message ProjectDirectoriesChanged {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  repeated string paths = 3;
+}
+
+message PauseProjectDirectory {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  string path = 3;
 }
 
 enum ProjectDirectorySortMode {

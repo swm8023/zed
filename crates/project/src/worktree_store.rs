@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use fs::{Fs, copy_recursive};
 use futures::{FutureExt, future::Shared};
 use gpui::{
@@ -178,6 +178,13 @@ impl WorktreeIdCounter {
     fn next(&self) -> u64 {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
+
+    fn reserve_through(&self, worktree_id: u64) {
+        self.0.fetch_max(
+            worktree_id.saturating_add(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 impl Global for WorktreeIdCounter {}
@@ -211,6 +218,7 @@ pub struct WorktreeStore {
     retain_worktrees: bool,
     worktrees: Vec<WorktreeHandle>,
     scanning_enabled: bool,
+    directory_page_worktrees: HashSet<WorktreeId>,
     #[allow(clippy::type_complexity)]
     loading_worktrees:
         HashMap<Arc<SanitizedPath>, Shared<Task<Result<Entity<Worktree>, Arc<anyhow::Error>>>>>,
@@ -246,6 +254,24 @@ impl WorktreeStore {
 
     pub fn init_remote(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_allocate_worktree_id);
+        client.add_entity_message_handler(Self::handle_project_directories_changed);
+    }
+
+    async fn handle_project_directories_changed(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ProjectDirectoriesChanged>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        let message = envelope.payload;
+        let worktree = this.read_with(&cx, |this, cx| {
+            this.worktree_for_id(WorktreeId::from_proto(message.worktree_id), cx)
+        });
+        if let Some(worktree) = worktree {
+            worktree.update(&mut cx, |worktree, cx| {
+                worktree.notify_project_directories_changed(message.paths, cx);
+            });
+        }
+        Ok(())
     }
 
     pub fn local(
@@ -260,6 +286,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            directory_page_worktrees: HashSet::default(),
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Local { fs },
@@ -280,6 +307,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            directory_page_worktrees: HashSet::default(),
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Remote {
@@ -887,12 +915,21 @@ impl WorktreeStore {
                     project_id: REMOTE_SERVER_PROJECT_ID,
                     path: path.to_proto(),
                     visible,
+                    directory_pages: cfg!(target_family = "wasm"),
                 })
                 .await?;
+            this.update(cx, |this, _| {
+                this.next_worktree_id.reserve_through(response.worktree_id);
+            });
 
             if let Some(existing_worktree) = this.read_with(cx, |this, cx| {
                 this.worktree_for_id(WorktreeId::from_proto(response.worktree_id), cx)
             }) {
+                if response.directory_pages {
+                    existing_worktree.update(cx, |worktree, cx| {
+                        worktree.enable_remote_directory_pages(cx);
+                    });
+                }
                 return Ok(existing_worktree);
             }
 
@@ -923,6 +960,11 @@ impl WorktreeStore {
             this.update(cx, |this, cx| {
                 this.add(&worktree, cx);
             });
+            if response.directory_pages {
+                worktree.update(cx, |worktree, cx| {
+                    worktree.enable_remote_directory_pages(cx);
+                });
+            }
             Ok(worktree)
         })
     }
@@ -1026,6 +1068,7 @@ impl WorktreeStore {
     }
 
     pub fn remove_worktree(&mut self, id_to_remove: WorktreeId, cx: &mut Context<Self>) {
+        self.directory_page_worktrees.remove(&id_to_remove);
         let mut removed = false;
         self.worktrees.retain(|worktree| {
             if let Some(worktree) = worktree.upgrade() {
@@ -1212,23 +1255,29 @@ impl WorktreeStore {
                 let worktrees = this.worktrees().collect::<Vec<_>>();
 
                 for worktree in worktrees {
+                    let directory_pages = this
+                        .directory_page_worktrees
+                        .contains(&worktree.read(cx).id());
                     worktree.update(cx, |worktree, cx| {
                         let client = downstream_client.clone();
-                        worktree.observe_updates(project_id, cx, {
-                            move |update| {
-                                let client = client.clone();
-                                async move {
-                                    if client.is_via_collab() {
-                                        client
-                                            .request(update)
-                                            .map(|result| result.log_err().is_some())
-                                            .await
-                                    } else {
-                                        client.send(update).log_err().is_some()
-                                    }
+                        let forward_update = move |update| {
+                            let client = client.clone();
+                            async move {
+                                if client.is_via_collab() {
+                                    client
+                                        .request(update)
+                                        .map(|result| result.log_err().is_some())
+                                        .await
+                                } else {
+                                    client.send(update).log_err().is_some()
                                 }
                             }
-                        });
+                        };
+                        if directory_pages && let Some(local) = worktree.as_local_mut() {
+                            local.observe_directory_metadata(project_id, cx, forward_update);
+                        } else {
+                            worktree.observe_updates(project_id, cx, forward_update);
+                        }
                     });
 
                     cx.emit(WorktreeStoreEvent::WorktreeUpdateSent(worktree.clone()))
@@ -1256,6 +1305,10 @@ impl WorktreeStore {
                 }
             })
             .collect()
+    }
+
+    pub fn enable_directory_pages(&mut self, id: WorktreeId) {
+        self.directory_page_worktrees.insert(id);
     }
 
     pub fn shared(

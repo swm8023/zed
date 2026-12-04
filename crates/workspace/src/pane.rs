@@ -1068,6 +1068,34 @@ impl Pane {
         }
     }
 
+    pub(crate) fn replace_deferred_item(
+        &mut self,
+        deferred_id: EntityId,
+        loaded: Box<dyn ItemHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_for_item_id(deferred_id) else {
+            return;
+        };
+        let old = mem::replace(&mut self.items[index], loaded.clone());
+        let was_focused = old.item_focus_handle(cx).contains_focused(window, cx);
+        if self.preview_item_id == Some(deferred_id) {
+            self.set_preview_item_id(Some(loaded.item_id()), cx);
+        }
+        for activation in &mut self.activation_history {
+            if activation.entity_id == deferred_id {
+                activation.entity_id = loaded.item_id();
+            }
+        }
+        cx.emit(Event::RemovedItem { item: old });
+        cx.emit(Event::AddItem { item: loaded });
+        if self.active_item_index == index {
+            self.activate_item(index, false, was_focused, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_item(
         &mut self,
         project_entry_id: Option<ProjectEntryId>,
@@ -1125,8 +1153,7 @@ impl Pane {
                 pane.set_preview_item_id(Some(new_item_id), cx);
             }
 
-            if let Some(text) = new_item.telemetry_event_text(cx) {
-            }
+            if let Some(text) = new_item.telemetry_event_text(cx) {}
 
             pane.add_item_inner(
                 new_item,
@@ -1143,9 +1170,20 @@ impl Pane {
             }
         };
 
+        let deferred_item = self
+            .items_of_type::<crate::deferred_item::DeferredItem>()
+            .find(|item| item.read(cx).active_project_path(cx).as_ref() == Some(&project_path));
         if let Some((index, existing_item)) = existing_item {
             set_up_existing_item(index, self, window, cx);
             existing_item
+        } else if let Some(deferred) = deferred_item {
+            let deferred_id = deferred.entity_id();
+            let item = build_item(self, window, cx);
+            self.replace_deferred_item(deferred_id, item.clone(), window, cx);
+            if let Some(index) = self.index_for_item_id(item.item_id()) {
+                set_up_existing_item(index, self, window, cx);
+            }
+            item
         } else {
             // If the item is being opened as preview and we have an existing preview tab,
             // open the new item in the position of the existing preview tab.
@@ -1364,8 +1402,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(text) = item.telemetry_event_text(cx) {
-        }
+        if let Some(text) = item.telemetry_event_text(cx) {}
 
         self.add_item_inner(
             item,
@@ -4622,6 +4659,14 @@ impl Render for Pane {
 
                     pane.project
                         .update(cx, |project, cx| {
+                            if cfg!(target_family = "wasm")
+                                && entry_id.is_none()
+                                && project.remote_client().is_some()
+                                && let Some(path) = &active_project_path
+                            {
+                                return cx
+                                    .emit(project::Event::RevealInProjectPanelPath(path.clone()));
+                            }
                             let entry_id = entry_id.or_else(|| {
                                 active_project_path
                                     .as_ref()

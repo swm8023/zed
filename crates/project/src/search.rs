@@ -5,6 +5,7 @@ use fancy_regex::{Captures, Regex, RegexBuilder};
 use gpui::Entity;
 use itertools::Itertools as _;
 use language::{Buffer, BufferSnapshot, CharKind};
+use sha2::{Digest as _, Sha256};
 use smol::future::yield_now;
 use std::{
     borrow::Cow,
@@ -18,6 +19,14 @@ use util::{
     paths::{PathMatcher, PathStyle},
     rel_path::RelPath,
 };
+
+pub fn project_search_revision(buffer: &BufferSnapshot) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for chunk in buffer.as_rope().chunks() {
+        digest.update(chunk.as_bytes());
+    }
+    digest.finalize().into()
+}
 
 #[derive(Debug)]
 pub enum SearchResult {

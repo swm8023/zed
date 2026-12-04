@@ -36,6 +36,19 @@ project panel and scroll it into view. This
 [auto-reveal behavior](./reference/all-settings.md#auto-reveal-entries) can be
 disabled with the `project_panel.auto_reveal_entries` setting.
 
+### WheelMaker Web Workspaces
+
+Explorer starts with the project root and its first page of direct children. Expand
+a directory to read its children, and scroll to load more entries in a large
+directory. To locate an open file deeper in the project, use **Reveal in Project
+Panel**. It loads the file's ancestor directories as needed.
+
+The browser remembers expanded directories for the current tab. When the Hub
+can resume the workspace, it checks each cached directory version and reuses
+the page if the directory is unchanged. Explorer receives Git and diagnostic
+summaries for its displayed entries. Open the Git or diagnostics view to see
+the corresponding project-wide details.
+
 ### Indentation
 
 Explorer labels use 15 px at the default UI scale. Set `project_panel.indent_size`

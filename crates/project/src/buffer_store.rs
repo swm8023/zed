@@ -1639,6 +1639,10 @@ impl BufferStore {
         self.shared_buffers.remove(peer_id);
     }
 
+    pub fn clear_peer_project_searches(&mut self, peer: proto::PeerId) {
+        self.project_search.searches_in_progress.retain(|(owner, _), _| *owner != peer);
+    }
+
     pub fn is_shared(&self, buffer_id: BufferId, cx: &App) -> bool {
         self.shared_buffers
             .values()

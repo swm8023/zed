@@ -8,6 +8,7 @@ use crate::{
         ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
         render_local_action_button, render_text_input, should_navigate_history,
     },
+    search_panel::SearchPanel,
     text_finder::TextFinder,
 };
 use anyhow::Context as _;
@@ -1782,6 +1783,13 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if cfg!(target_family = "wasm") && workspace.project().read(cx).remote_client().is_some() {
+            let config = DeploySearch {
+                included_files: Some(filter_str),
+                ..Default::default()
+            };
+            return SearchPanel::open_query_in_editor(workspace, &config, false, window, cx);
+        }
         let weak_workspace = cx.entity().downgrade();
 
         let entity = cx
@@ -1805,6 +1813,17 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if cfg!(target_family = "wasm") && workspace.project().read(cx).remote_client().is_some() {
+            let mut config = action.clone();
+            if config.query.is_none() {
+                config.query = workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<Editor>(cx))
+                    .map(|editor| editor.query_suggestion(None, window, cx))
+                    .filter(|query| !query.is_empty());
+            }
+            return SearchPanel::open_query_in_editor(workspace, &config, true, window, cx);
+        }
         let existing = workspace
             .active_pane()
             .read(cx)
@@ -1870,7 +1889,11 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::existing_or_new_search(workspace, None, &DeploySearch::default(), window, cx)
+        let config = DeploySearch::default();
+        if cfg!(target_family = "wasm") && workspace.project().read(cx).remote_client().is_some() {
+            return SearchPanel::open_query_in_editor(workspace, &config, false, window, cx);
+        }
+        Self::existing_or_new_search(workspace, None, &config, window, cx)
     }
 
     fn existing_or_new_search(

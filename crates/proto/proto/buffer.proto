@@ -317,6 +317,86 @@ message SearchQuery {
   string files_to_exclude_legacy = 7;
 }
 
+message FindBufferMatches {
+  BufferVersion buffer = 1;
+  SearchQuery query = 2;
+  uint64 start = 3;
+  uint64 end = 4;
+}
+
+message FindBufferMatchesResponse {
+  BufferVersion buffer = 1;
+  repeated AnchorRange matches = 2;
+  bool stale = 3;
+  bool truncated = 4;
+}
+
+message SearchProjectPreviews {
+  uint64 project_id = 1;
+  uint64 handle = 2;
+  SearchQuery query = 3;
+}
+
+message ProjectSearchPreviewBatch {
+  repeated ProjectSearchPreview hits = 1;
+  ProjectSearchPreviewProgress progress = 2;
+}
+
+message ProjectSearchPreview {
+  ProjectPath path = 1;
+  string line = 2;
+  uint32 highlight_start = 3;
+  uint32 highlight_end = 4;
+  uint32 row = 5;
+  uint32 column = 6;
+  uint32 end_row = 7;
+  uint32 end_column = 8;
+  bytes revision = 9;
+}
+
+message ProjectSearchReplacement {
+  ProjectPath path = 1;
+  bytes revision = 2;
+  repeated ProjectSearchRange ranges = 3;
+}
+
+message ProjectSearchRange {
+  uint32 row = 1;
+  uint32 column = 2;
+  uint32 end_row = 3;
+  uint32 end_column = 4;
+}
+
+message ReadProjectSearchContext {
+  uint64 project_id = 1;
+  ProjectPath path = 2;
+  bytes revision = 3;
+  uint32 row = 4;
+  uint32 column = 5;
+}
+
+message ReadProjectSearchContextResponse {
+  uint32 start_row = 1;
+  repeated string lines = 2;
+}
+
+message ReplaceProjectSearchMatches {
+  uint64 project_id = 1;
+  SearchQuery query = 2;
+  string replacement = 3;
+  repeated ProjectSearchReplacement files = 4;
+}
+
+message ReplaceProjectSearchMatchesResponse {
+  ProjectTransaction transaction = 1;
+}
+
+enum ProjectSearchPreviewProgress {
+  PROJECT_SEARCH_PREVIEW_PROGRESS_SEARCHING = 0;
+  PROJECT_SEARCH_PREVIEW_PROGRESS_WAITING_FOR_SCAN = 1;
+  PROJECT_SEARCH_PREVIEW_PROGRESS_LIMIT_REACHED = 2;
+}
+
 message FindSearchCandidates {
   uint64 project_id = 1;
   SearchQuery query = 2;

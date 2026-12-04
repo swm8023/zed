@@ -22,13 +22,34 @@ use remote::{
     RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform,
     SshConnectionOptions,
 };
-use rpc::proto::Envelope;
+use rpc::proto::{Envelope, Message as _, ReadProjectDirectoryResponse, envelope::Payload};
 use sqlez::remote_sql::BrowserDraft;
 use ui::PopoverMenuHandle;
 use util::paths::{PathStyle, RemotePathBuf};
 use wasm_bindgen::{JsCast as _, closure::Closure};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 use workspace::notifications::DetachAndPromptErr as _;
+
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/directory_cache.js")]
+unsafe extern "C" {
+    #[wasm_bindgen(js_name = readDirectoryExpansion)]
+    pub(crate) fn read_directory_expansion() -> Option<String>;
+
+    #[wasm_bindgen(js_name = writeDirectoryExpansion)]
+    pub(crate) fn write_directory_expansion(value: &str);
+
+    #[wasm_bindgen(js_name = readDirectoryPage)]
+    fn read_directory_page(key: &str) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_name = writeDirectoryPage)]
+    fn write_directory_page(key: &str, response: &js_sys::Uint8Array);
+}
+
+struct PendingDirectoryPage {
+    cache_key: String,
+    cached: Option<ReadProjectDirectoryResponse>,
+}
 
 #[derive(Clone)]
 struct ActiveWorkspace {
@@ -75,6 +96,7 @@ pub async fn prepare_switch() -> Result<bool> {
 struct Connection {
     arch: RemoteArch,
     url: String,
+    resumable: bool,
     connection_options: SshConnectionOptions,
     cancelled: AtomicBool,
     connected: Arc<AtomicBool>,
@@ -95,6 +117,7 @@ impl Connection {
         };
         Ok(Self {
             url,
+            resumable: endpoint.search() == "?resume=1",
             arch,
             connection_options,
             cancelled: AtomicBool::new(false),
@@ -198,7 +221,7 @@ impl Drop for Socket {
 #[async_trait(?Send)]
 impl RemoteConnection for Connection {
     fn supports_reconnect(&self) -> bool {
-        false
+        self.resumable
     }
 
     fn start_proxy(
@@ -211,7 +234,7 @@ impl RemoteConnection for Connection {
         _delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Task<Result<i32>> {
-        if reconnect {
+        if reconnect && !self.resumable {
             return Task::ready(Err(anyhow!(
                 "Reload the page to reconnect to the local server"
             )));
@@ -224,10 +247,21 @@ impl RemoteConnection for Connection {
             return Task::ready(Ok(0));
         }
         *stored_cancellation = Some(cancellation);
-        let url = self.url.clone();
+        let url = if reconnect {
+            format!("{}&attach=1", self.url)
+        } else {
+            self.url.clone()
+        };
         let connected = self.connected.clone();
+        let directory_cache_scope = self.resumable.then(|| {
+            self.url
+                .split_once('?')
+                .map_or(self.url.as_str(), |(path, _)| path)
+                .to_owned()
+        });
         cx.spawn(async move |_| {
             let mut socket = Socket::new(&url, connected)?;
+            let mut directory_pages = HashMap::default();
             let cancelled = cancelled.fuse();
             futures::pin_mut!(cancelled);
             select! {
@@ -242,7 +276,28 @@ impl RemoteConnection for Connection {
                 select! {
                     _ = cancelled => return Ok(0),
                     message = outgoing.next().fuse() => {
-                        let Some(message) = message else { return Ok(0) };
+                        let Some(mut message) = message else { return Ok(0) };
+                        if let Some(scope) = directory_cache_scope.as_deref()
+                            && let Some(Payload::ReadProjectDirectory(request)) = &mut message.payload
+                            && request.after.is_none()
+                        {
+                            let cache_key = format!(
+                                "{scope}/{}/{}/{}/{}/{}/{}",
+                                request.worktree_id, request.sort_mode, request.sort_order,
+                                request.hide_ignored, request.hide_hidden, request.path
+                            );
+                            let cached = if request.known_version.is_none() {
+                                let value = JsFuture::from(read_directory_page(&cache_key)).await.ok();
+                                value.and_then(|value| value.dyn_into::<js_sys::Uint8Array>().ok())
+                                    .and_then(|bytes| ReadProjectDirectoryResponse::decode(bytes.to_vec().as_slice()).ok())
+                            } else {
+                                None
+                            };
+                            if let Some(cached) = &cached && !cached.version.is_empty() {
+                                request.known_version = Some(cached.version.clone());
+                            }
+                            directory_pages.insert(message.id, PendingDirectoryPage { cache_key, cached });
+                        }
                         let length = u32::try_from(message.encoded_size())?;
                         let mut frame = Vec::with_capacity(length as usize + 4);
                         frame.extend_from_slice(&length.to_le_bytes());
@@ -258,7 +313,22 @@ impl RemoteConnection for Connection {
                             if frame.len() - 4 != length as usize {
                                 bail!("Invalid Zed RPC length");
                             }
-                            incoming.unbounded_send(Envelope::decode_from_slice(&frame[4..])?)?;
+                            let mut message = Envelope::decode_from_slice(&frame[4..])?;
+                            if let Some(pending) = message.responding_to.and_then(|id| directory_pages.remove(&id))
+                                && let Some(Payload::ReadProjectDirectoryResponse(response)) = &mut message.payload
+                            {
+                                if response.unchanged {
+                                    if let Some(cached) = pending.cached
+                                        && cached.version == response.version
+                                    {
+                                        *response = cached;
+                                    }
+                                } else {
+                                    let bytes = js_sys::Uint8Array::new_from_slice(&response.encode_to_vec());
+                                    write_directory_page(&pending.cache_key, &bytes);
+                                }
+                            }
+                            incoming.unbounded_send(message)?;
                             if let Err(error) = activity.try_send(()) && error.is_disconnected() {
                                 return Ok(0);
                             }
@@ -392,12 +462,11 @@ fn install_browser_shortcuts(
             return;
         }
         let key = event.key();
-        if !matches!(key.as_str(), "o" | "s") {
+        if !matches!(key.as_str(), "f" | "o" | "s") {
             return;
         }
 
-        // Handle the two shortcuts reserved by the browser before it opens
-        // its file picker or saves the enclosing HTML document.
+        // Handle editor shortcuts that the browser reserves for itself.
         event.prevent_default();
         event.stop_propagation();
         if event.repeat() {
@@ -415,6 +484,10 @@ fn install_browser_shortcuts(
         let app_state = app_state.clone();
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(error) = window.update(&mut callback_cx, |multi_workspace, window, cx| {
+                if key == "f" {
+                    window.dispatch_action(Box::new(search::buffer_search::Deploy::find()), cx);
+                    return;
+                }
                 let workspace = multi_workspace.workspace().clone();
                 workspace.update(cx, |workspace, cx| match key.as_str() {
                     "o" => workspace::prompt_for_open_path_and_open(

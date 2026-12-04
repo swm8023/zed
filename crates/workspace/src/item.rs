@@ -410,6 +410,10 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
 pub trait SerializableItem: Item {
     fn serialized_item_kind() -> &'static str;
 
+    fn deferred_file_path(_: WorkspaceId, _: ItemId, _: &App) -> Option<std::path::PathBuf> {
+        None
+    }
+
     fn cleanup(
         workspace_id: WorkspaceId,
         alive_items: Vec<ItemId>,
@@ -805,7 +809,6 @@ impl<T: Item> ItemHandle for Entity<T> {
                         {
                             workspace.unfollow(leader_id, window, cx);
                         }
-
                     }
 
                     if let Some(item) = item.to_serializable_item_handle(cx)

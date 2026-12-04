@@ -1522,6 +1522,10 @@ impl<T: Send + Clone + 'static> Signal<T> {
     fn wait(&self) -> Shared<Task<Option<T>>> {
         self.rx.clone()
     }
+
+    fn is_set(&self) -> bool {
+        self.tx.lock().is_none()
+    }
 }
 
 pub(crate) struct ChannelClient {
@@ -1644,6 +1648,15 @@ impl ChannelClient {
         }
 
         if let Some(proto::envelope::Payload::RemoteStarted(_)) = &incoming.payload {
+            if this.name == "web-server" && incoming.id == 0 && this.remote_started.is_set() {
+                // A refreshed browser starts a new RPC channel on the retained server.
+                // A transport reconnect keeps its existing channel and message sequence.
+                this.buffer.lock().clear();
+                this.response_channels.lock().clear();
+                this.stream_response_channels.lock().clear();
+                this.max_received.store(0, SeqCst);
+                this.send_handshake().log_err();
+            }
             this.remote_started.set(());
             let mut envelope = proto::Ack {}.into_envelope(0, Some(incoming.id), None);
             envelope.id = this.next_message_id.fetch_add(1, SeqCst);
@@ -2026,6 +2039,45 @@ mod tests {
             .connection_type(),
             "wsl"
         );
+    }
+
+    #[gpui::test]
+    async fn test_web_server_greets_a_fresh_browser_after_refresh(cx: &mut TestAppContext) {
+        let (incoming_tx, incoming_rx) = mpsc::unbounded();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded();
+        let _server =
+            cx.update(|cx| ChannelClient::new(incoming_rx, outgoing_tx, cx, "web-server", false));
+
+        let startup = outgoing_rx.next().await.unwrap();
+        assert!(matches!(
+            startup.payload,
+            Some(proto::envelope::Payload::RemoteStarted(_))
+        ));
+        incoming_tx
+            .unbounded_send(proto::RemoteStarted {}.into_envelope(0, None, None))
+            .unwrap();
+        assert_eq!(outgoing_rx.next().await.unwrap().responding_to, Some(0));
+
+        incoming_tx
+            .unbounded_send(proto::RemoteStarted {}.into_envelope(7, None, None))
+            .unwrap();
+        let reconnect = outgoing_rx.next().await.unwrap();
+        assert!(matches!(
+            reconnect.payload,
+            Some(proto::envelope::Payload::Ack(_))
+        ));
+        assert_eq!(reconnect.responding_to, Some(7));
+
+        incoming_tx
+            .unbounded_send(proto::RemoteStarted {}.into_envelope(0, None, None))
+            .unwrap();
+        let refresh = outgoing_rx.next().await.unwrap();
+        assert!(matches!(
+            refresh.payload,
+            Some(proto::envelope::Payload::RemoteStarted(_))
+        ));
+        assert_ne!(refresh.id, startup.id);
+        assert_eq!(outgoing_rx.next().await.unwrap().responding_to, Some(0));
     }
 
     #[gpui::test]

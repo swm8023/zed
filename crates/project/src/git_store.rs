@@ -82,7 +82,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{self, AtomicU64},
+        atomic::{self, AtomicBool, AtomicU64},
     },
     time::{Duration, SystemTime},
 };
@@ -105,6 +105,7 @@ use zeroize::Zeroize;
 
 pub struct GitStore {
     state: GitStoreState,
+    send_statuses_to_browser: Arc<AtomicBool>,
     project: Option<WeakEntity<Project>>,
     buffer_store: Entity<BufferStore>,
     worktree_store: Entity<WorktreeStore>,
@@ -1039,6 +1040,7 @@ impl GitStore {
         let diff_base_setting = ProjectSettings::get_global(cx).git.diff_base;
         GitStore {
             state,
+            send_statuses_to_browser: Arc::new(AtomicBool::new(true)),
             project: None,
             buffer_store,
             worktree_store,
@@ -1182,7 +1184,32 @@ impl GitStore {
         self.set_active_repo_id(repo_id, cx);
     }
 
+    pub fn set_browser_status_view(&mut self, show_statuses: bool, cx: &App) {
+        if self
+            .send_statuses_to_browser
+            .swap(show_statuses, atomic::Ordering::Relaxed)
+            == show_statuses
+        {
+            return;
+        }
+        if let GitStoreState::Local {
+            downstream: Some(downstream),
+            ..
+        } = &self.state
+        {
+            for repository in self.repositories.values() {
+                downstream
+                    .updates_tx
+                    .unbounded_send(DownstreamUpdate::UpdateRepository(
+                        repository.read(cx).snapshot.clone(),
+                    ))
+                    .log_err();
+            }
+        }
+    }
+
     pub fn shared(&mut self, project_id: u64, client: AnyProtoClient, cx: &mut Context<Self>) {
+        let send_statuses = self.send_statuses_to_browser.clone();
         match &mut self.state {
             GitStoreState::Remote {
                 downstream: downstream_client,
@@ -1217,7 +1244,12 @@ impl GitStore {
                         cx.background_spawn(async move {
                             while let Some(update) = updates_rx.next().await {
                                 match update {
-                                    DownstreamUpdate::UpdateRepository(snapshot) => {
+                                    DownstreamUpdate::UpdateRepository(mut snapshot) => {
+                                        if !send_statuses.load(atomic::Ordering::Relaxed) {
+                                            snapshot.statuses_by_path = SumTree::default();
+                                            snapshot.merge.merge_heads_by_conflicted_path =
+                                                Default::default();
+                                        }
                                         if let Some(old_snapshot) = snapshots.get_mut(&snapshot.id)
                                         {
                                             let update =
@@ -6271,6 +6303,17 @@ impl RepositorySnapshot {
 
     pub fn status_summary(&self) -> GitSummary {
         self.statuses_by_path.summary().item_summary
+    }
+
+    pub fn status_summary_for_path(&self, path: &RepoPath, directory: bool) -> GitSummary {
+        if !directory {
+            return self
+                .status_for_path(path)
+                .map_or(GitSummary::UNCHANGED, |status| status.status.into());
+        }
+        let mut statuses = self.statuses_by_path.cursor::<PathProgress>(());
+        statuses.seek_forward(&PathTarget::Path(path), Bias::Left);
+        statuses.summary(&PathTarget::Successor(path), Bias::Left)
     }
 
     pub fn status_for_path(&self, path: &RepoPath) -> Option<StatusEntry> {

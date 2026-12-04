@@ -1,5 +1,6 @@
 mod headless_project;
 mod web_profile;
+mod web_search;
 
 #[cfg(test)]
 mod remote_editing_tests;
@@ -740,6 +741,13 @@ pub(crate) fn web_request_allowed(payload: &proto::envelope::Payload) -> bool {
             | Payload::FindProjectFiles(_)
             | Payload::CancelProjectFileSearch(_)
             | Payload::ReadProjectDirectory(_)
+            | Payload::ReadProjectPathEntries(_)
+            | Payload::PauseProjectDirectory(_)
+            | Payload::SetBrowserProjectView(_)
+            | Payload::FindBufferMatches(_)
+            | Payload::SearchProjectPreviews(_)
+            | Payload::ReadProjectSearchContext(_)
+            | Payload::ReplaceProjectSearchMatches(_)
             | Payload::FindSearchCandidates(_)
             | Payload::FindSearchCandidatesCancelled(_)
             | Payload::RegisterBufferWithLanguageServers(_)

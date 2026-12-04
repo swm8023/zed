@@ -59,7 +59,7 @@ async function loadWorkspaceState() {
     }
 }
 
-function monitorWorkspace(editor) {
+function monitorWorkspace(editor, resumable) {
     let saving = false;
     let lastRevision;
     let failedChecks = 0;
@@ -72,7 +72,7 @@ function monitorWorkspace(editor) {
             if (healthy) {
                 failedChecks = 0;
                 report("zed-alive");
-            } else if (++failedChecks >= 2) {
+            } else if (++failedChecks >= (resumable ? 5 : 2)) {
                 report("zed-interrupted");
             }
         }
@@ -152,7 +152,8 @@ try {
         location.reload();
     } else {
         if (!response.ok) throw new Error("Could not load the workspace configuration.");
-        const { workspace, architecture } = await response.json();
+        const { workspace, architecture, resumable } = await response.json();
+        const canResume = managed && resumable === true;
         const [editor, profile, savedState] = await Promise.all([
             import(new URL("zed_web_workspace.js", assetBase).href).then(async ({ default: init, ...editor }) => {
                 await init();
@@ -163,7 +164,7 @@ try {
         ]);
         await editor.start_workspace(workspace, architecture, profile, managed ? sessionPath : undefined,
             savedState?.workspace, savedState?.drafts?.length ? JSON.stringify(savedState.drafts) : undefined,
-            assetBase.href);
+            assetBase.href, canResume);
         if (stateCompatible && savedState?.drafts?.some(draft => draft.tab !== storageKey.tab)) {
             try {
                 const storage = await workspaceStorage;
@@ -183,8 +184,8 @@ try {
                 }
             });
         }
-        report("zed-ready", { recovery: true });
-        if (managed) monitorWorkspace(editor);
+        report("zed-ready", { recovery: true, resumable: canResume });
+        if (managed) monitorWorkspace(editor, canResume);
     }
 } catch (error) {
     status.setAttribute("role", "alert");

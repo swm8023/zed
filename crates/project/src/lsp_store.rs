@@ -4630,6 +4630,7 @@ pub struct LspStore {
     mode: LspStoreMode,
     last_formatting_failure: Option<String>,
     downstream_client: Option<(AnyProtoClient, u64)>,
+    send_browser_diagnostics: bool,
     nonce: u128,
     buffer_store: Entity<BufferStore>,
     worktree_store: Entity<WorktreeStore>,
@@ -5056,6 +5057,7 @@ impl LspStore {
             }),
             last_formatting_failure: None,
             downstream_client: None,
+            send_browser_diagnostics: true,
             buffer_store,
             worktree_store,
             languages: languages.clone(),
@@ -5157,6 +5159,7 @@ impl LspStore {
         Self {
             mode: LspStoreMode::Remote(remote_state),
             downstream_client: None,
+            send_browser_diagnostics: true,
             last_formatting_failure: None,
             buffer_store,
             worktree_store,
@@ -5889,8 +5892,22 @@ impl LspStore {
         self.active_entry = active_entry;
     }
 
-    pub(crate) fn send_diagnostic_summaries(&self, worktree: &mut Worktree) {
-        if let Some((client, downstream_project_id)) = self.downstream_client.clone()
+    pub fn set_browser_diagnostics_view(&mut self, enabled: bool, cx: &App) {
+        let changed = std::mem::replace(&mut self.send_browser_diagnostics, enabled) != enabled;
+        if changed && enabled {
+            for worktree in self.worktree_store.read(cx).visible_worktrees(cx) {
+                self.send_diagnostic_summaries(worktree.read(cx));
+            }
+        }
+    }
+
+    pub fn reset_browser_diagnostic_summaries(&mut self) {
+        self.diagnostic_summaries.clear();
+    }
+
+    pub(crate) fn send_diagnostic_summaries(&self, worktree: &Worktree) {
+        if self.send_browser_diagnostics
+            && let Some((client, downstream_project_id)) = self.downstream_client.clone()
             && let Some(diangostic_summaries) = self.diagnostic_summaries.get(&worktree.id())
         {
             let mut summaries = diangostic_summaries.iter().flat_map(|(path, summaries)| {
@@ -5898,13 +5915,13 @@ impl LspStore {
                     .iter()
                     .map(|(server_id, summary)| summary.to_proto(*server_id, path.as_ref()))
             });
-            if let Some(summary) = summaries.next() {
+            while let Some(summary) = summaries.next() {
                 client
                     .send(proto::UpdateDiagnosticSummary {
                         project_id: downstream_project_id,
                         worktree_id: worktree.id().to_proto(),
                         summary: Some(summary),
-                        more_summaries: summaries.collect(),
+                        more_summaries: summaries.by_ref().take(31).collect(),
                     })
                     .log_err();
             }
@@ -10004,7 +10021,10 @@ impl LspStore {
 
         let mut cleared_paths: Vec<ProjectPath> = Vec::new();
         let mut cleared_server_ids: HashSet<LanguageServerId> = HashSet::default();
-        let downstream = self.downstream_client.clone();
+        let downstream = self
+            .downstream_client
+            .clone()
+            .filter(|_| self.send_browser_diagnostics);
 
         for (path, _, _) in changes
             .iter()
@@ -10369,8 +10389,9 @@ impl LspStore {
             }
         }
 
-        if let Some((diagnostics_summary, (downstream_client, _))) =
-            diagnostics_summary.zip(self.downstream_client.as_ref())
+        if self.send_browser_diagnostics
+            && let Some((diagnostics_summary, (downstream_client, _))) =
+                diagnostics_summary.zip(self.downstream_client.as_ref())
         {
             downstream_client.send(diagnostics_summary).log_err();
         }
@@ -11431,8 +11452,9 @@ impl LspStore {
                     .push(project_path);
             }
 
-            if let Some((diagnostics_summary, (downstream_client, _))) =
-                diagnostics_summary.zip(lsp_store.downstream_client.as_ref())
+            if lsp_store.send_browser_diagnostics
+                && let Some((diagnostics_summary, (downstream_client, _))) =
+                    diagnostics_summary.zip(lsp_store.downstream_client.as_ref())
             {
                 downstream_client.send(diagnostics_summary).log_err();
             }
@@ -12918,7 +12940,9 @@ impl LspStore {
         for (worktree_id, summaries) in self.diagnostic_summaries.iter_mut() {
             summaries.retain(|path, summaries_by_server_id| {
                 if summaries_by_server_id.remove(&server_id).is_some() {
-                    if let Some((client, project_id)) = self.downstream_client.clone() {
+                    if self.send_browser_diagnostics
+                        && let Some((client, project_id)) = self.downstream_client.clone()
+                    {
                         client
                             .send(proto::UpdateDiagnosticSummary {
                                 project_id,

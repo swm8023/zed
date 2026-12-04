@@ -42,6 +42,7 @@ pub async fn start_workspace(
     saved_workspace: Option<String>,
     saved_drafts: Option<String>,
     asset_base: Option<String>,
+    resumable: Option<bool>,
 ) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     gpui_web::init_logging();
@@ -53,6 +54,7 @@ pub async fn start_workspace(
         saved_workspace.as_deref(),
         saved_drafts.as_deref(),
         asset_base.as_deref(),
+        resumable.unwrap_or(false),
     )
     .await
     .map_err(|error| JsValue::from_str(&format!("{error:#}")))
@@ -90,6 +92,7 @@ async fn launch_workspace(
     saved_workspace: Option<&str>,
     saved_drafts: Option<&str>,
     asset_base: Option<&str>,
+    resumable: bool,
 ) -> Result<()> {
     let global_config =
         GlobalConfig::parse(global_config).context("Loading the global Zed configuration")?;
@@ -167,7 +170,12 @@ async fn launch_workspace(
         gpui_web::CanvasFontFallback::EmojiAndCjk,
     ));
     let http_client = Arc::new(platform.fetch_http_client());
-    let proxy_endpoint = format!("{socket_origin}{endpoint}zed-proxy");
+    let proxy_options = if managed && resumable {
+        "?resume=1"
+    } else {
+        ""
+    };
+    let proxy_endpoint = format!("{socket_origin}{endpoint}zed-proxy{proxy_options}");
     let (startup, ready) = oneshot::channel();
     Application::with_platform(platform.clone())
         .with_assets(global_config.assets.clone())
@@ -175,6 +183,13 @@ async fn launch_workspace(
             cx.set_http_client(http_client);
             cx.set_global(app_db);
             cx.set_global(BrowserPlatform(platform));
+            if managed {
+                let saved = windows_loopback::read_directory_expansion().unwrap_or_default();
+                cx.set_global(project_panel::BrowserDirectoryExpansion::new(
+                    &saved,
+                    windows_loopback::write_directory_expansion,
+                ));
+            }
             let session = cx.new(|cx| session::AppSession::new(session, cx));
             let task = initialize(session, &global_config, &asset_base, managed, cx).map(
                 |(state, grammar_loader)| {

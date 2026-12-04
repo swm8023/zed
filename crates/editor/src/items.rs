@@ -1243,6 +1243,14 @@ impl SerializableItem for Editor {
         "Editor"
     }
 
+    fn deferred_file_path(workspace_id: WorkspaceId, item_id: ItemId, cx: &App) -> Option<PathBuf> {
+        let editor = EditorDb::global(cx).get_serialized_editor(item_id, workspace_id).log_err()??;
+        if editor.contents.is_some() && ProjectSettings::get_global(cx).session.restore_unsaved_buffers {
+            return None;
+        }
+        editor.abs_path
+    }
+
     fn cleanup(
         workspace_id: WorkspaceId,
         alive_items: Vec<ItemId>,
@@ -2070,6 +2078,11 @@ impl SearchableItem for Editor {
         cx: &mut Context<Self>,
     ) -> Task<Vec<Range<Anchor>>> {
         let buffer = self.buffer().read(cx).snapshot(cx);
+        #[cfg(target_family = "wasm")]
+        let host = self
+            .project()
+            .and_then(|project| project.read(cx).remote_client())
+            .map(|remote| remote.read(cx).proto_client());
         let search_within_ranges = self
             .background_highlights
             .get(&HighlightKey::SearchWithinRange)
@@ -2095,6 +2108,35 @@ impl SearchableItem for Editor {
 
                     #[cfg(target_family = "wasm")]
                     {
+                        if let Some(host) = &host
+                            && deleted_hunk_anchor.is_none()
+                        {
+                            let version = proto::BufferVersion {
+                                id: search_buffer.remote_id().to_proto(),
+                                version: language::proto::serialize_version(
+                                    search_buffer.version(),
+                                ),
+                            };
+                            if let Some(response) = host
+                                .request(proto::FindBufferMatches {
+                                    buffer: Some(version.clone()),
+                                    query: Some(query.to_proto()),
+                                    start: search_range.start.0 as u64,
+                                    end: search_range.end.0 as u64,
+                                })
+                                .await
+                                .log_err()
+                                && !response.stale
+                                && response.buffer.as_ref() == Some(&version)
+                            {
+                                ranges.extend(response.matches.into_iter().filter_map(|range| {
+                                    let range = language::proto::deserialize_anchor_range(range)
+                                        .log_err()?;
+                                    buffer.anchor_range_in_buffer(range)
+                                }));
+                            }
+                            continue;
+                        }
                         let matches = query
                             .search(
                                 search_buffer,

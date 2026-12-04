@@ -41,10 +41,15 @@ let current;
 let busy = false;
 let previousTab;
 let previousProject;
-const tab = crypto.randomUUID();
+let previousSession;
+let tab = crypto.randomUUID();
 try {
     previousTab = sessionStorage.getItem("zed-tab");
     previousProject = sessionStorage.getItem("zed-project");
+    if (performance.getEntriesByType("navigation")[0]?.type === "reload") {
+        previousSession = sessionStorage.getItem("zed-project-session");
+        if (previousTab) tab = previousTab;
+    }
     sessionStorage.setItem("zed-tab", tab);
 } catch (error) {
     console.warn("Could not reopen the browser project", error);
@@ -101,11 +106,14 @@ function waitForFrame(frame, types, timeout) {
 function close(workspace) {
     if (!workspace) return;
     workspace.frame.remove();
-    fetch(workspace.sessionPath + "close", {
-        method: "DELETE",
-        headers: { "X-WheelMaker-CSRF": identity.csrfToken },
-        keepalive: true,
-    }).catch(() => {});
+    if (current && workspace !== current && workspace.sessionId === current.sessionId) return;
+    const headers = { "X-WheelMaker-CSRF": identity.csrfToken };
+    const release = workspace.resumable
+        ? fetch(workspace.sessionPath + "release-proxy", { method: "POST", headers, keepalive: true })
+        : Promise.resolve();
+    release.catch(() => {}).then(() => fetch(workspace.sessionPath + "close", {
+        method: "DELETE", headers, keepalive: true,
+    })).catch(() => {});
 }
 
 async function open(projectId, recovering = false) {
@@ -115,10 +123,13 @@ async function open(projectId, recovering = false) {
     let candidate;
     try {
         show(recovering ? "Restoring the editor…" : "Connecting to the project…");
+        const resume = recovering && current?.resumable
+            ? current.sessionId
+            : (!current && previousProject === projectId ? previousSession : undefined);
         const { sessionId, assets, sessionPath } = await request("/_zed/workspace/", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-WheelMaker-CSRF": identity.csrfToken },
-            body: JSON.stringify({ projectId }),
+            body: JSON.stringify({ projectId, resume }),
             signal: AbortSignal.timeout(15000),
         });
         const frame = document.createElement("iframe");
@@ -130,7 +141,7 @@ async function open(projectId, recovering = false) {
         frame.src = `${assets}index.html?wmSession=${encodeURIComponent(sessionId)}`;
         const ready = waitForFrame(frame, ["zed-ready", "zed-failed"], recovering ? 25000 : 180000);
         editor.append(frame);
-        candidate = { frame, projectId, sessionPath };
+        candidate = { frame, projectId, sessionPath, sessionId };
         const result = await ready;
         if (result.type === "zed-failed") throw new Error(result.error);
         if (current && !recovering && !current.interrupted) {
@@ -140,12 +151,19 @@ async function open(projectId, recovering = false) {
             const result = await approved;
             if (!result.accepted) return false;
         }
-        close(current);
+        if (current?.sessionId === sessionId) current.frame.remove();
+        else close(current);
         current = candidate;
         candidate = null;
         current.recovery = result.recovery;
+        current.resumable = result.resumable;
         current.lastAlive = performance.now();
-        try { sessionStorage.setItem("zed-project", projectId); }
+        previousSession = undefined;
+        try {
+            sessionStorage.setItem("zed-project", projectId);
+            if (current.resumable) sessionStorage.setItem("zed-project-session", sessionId);
+            else sessionStorage.removeItem("zed-project-session");
+        }
         catch (error) { console.warn("Could not remember the browser project", error); }
         document.body.classList.add("workspace-open");
         delete frame.dataset.pending;
@@ -199,7 +217,7 @@ document.addEventListener("visibilitychange", () => {
 
 projects.addEventListener("change", () => open(projects.value));
 window.addEventListener("pagehide", event => {
-    if (!event.persisted) close(current);
+    if (!event.persisted && !current?.resumable) close(current);
 });
 
 try {

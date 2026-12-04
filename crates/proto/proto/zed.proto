@@ -511,7 +511,20 @@ message Envelope {
     FindProjectFilesResponse find_project_files_response = 501;
     CancelProjectFileSearch cancel_project_file_search = 502;
     ReadProjectDirectory read_project_directory = 503;
-    ReadProjectDirectoryResponse read_project_directory_response = 504; // current max
+    ReadProjectDirectoryResponse read_project_directory_response = 504;
+    FindBufferMatches find_buffer_matches = 505;
+    FindBufferMatchesResponse find_buffer_matches_response = 506;
+    SearchProjectPreviews search_project_previews = 507;
+    ProjectSearchPreviewBatch project_search_preview_batch = 508;
+    ProjectDirectoriesChanged project_directories_changed = 509;
+    PauseProjectDirectory pause_project_directory = 510;
+    ReplaceProjectSearchMatches replace_project_search_matches = 511;
+    ReplaceProjectSearchMatchesResponse replace_project_search_matches_response = 512;
+    ReadProjectPathEntries read_project_path_entries = 513;
+    ReadProjectPathEntriesResponse read_project_path_entries_response = 514;
+    ReadProjectSearchContext read_project_search_context = 515;
+    ReadProjectSearchContextResponse read_project_search_context_response = 516;
+    SetBrowserProjectView set_browser_project_view = 517; // current max
   }
 
   reserved 87 to 88;

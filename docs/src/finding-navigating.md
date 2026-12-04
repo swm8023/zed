@@ -41,6 +41,17 @@ Select **Open in Editor** to use the current search in a
 [multibuffer](./multibuffers.md) and edit or replace matches with surrounding
 context.
 
+### Search in a WheelMaker Web Workspace
+
+The Hub matches file names and project content, including files in directories
+you have yet to expand. Project search shows bounded previews. Select a match to
+load and open the file at its location, or use **Show Match Context** in the
+search editor to read nearby lines.
+
+**Replace All** applies the displayed matches on the Hub after verifying their
+file versions. Zed opens the unsaved changes for review and undo. If a file has
+changed since the search, run the search again before replacing.
+
 ## Go to Definition
 
 Jump to where a symbol is defined with {#kb editor::GoToDefinition} (or `Cmd+Click` / `Ctrl+Click`). If there are multiple definitions, they open in a multibuffer.

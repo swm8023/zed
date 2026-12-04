@@ -389,6 +389,7 @@ impl ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        workspace.project().update(cx, |project, cx| project.set_browser_project_view(None, Some(true), cx));
         if let Some(existing) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
             let is_active = workspace
                 .active_item(cx)
@@ -730,6 +731,11 @@ impl Focusable for ProjectDiagnosticsEditor {
 }
 
 impl Item for ProjectDiagnosticsEditor {
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| project.set_browser_project_view(None, Some(false), cx));
+    }
+
+
     type Event = EditorEvent;
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {

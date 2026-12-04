@@ -1,7 +1,8 @@
 use super::{SerializedAxis, SerializedWindowBounds};
 use crate::{
-    Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId, item::ItemHandle,
-    multi_workspace::SerializedProjectGroupState, path_list::PathList,
+    Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId,
+    deferred_item::DeferredItem, item::ItemHandle, multi_workspace::SerializedProjectGroupState,
+    path_list::PathList,
 };
 use anyhow::{Context, Result};
 use async_recursion::async_recursion;
@@ -10,11 +11,11 @@ use db::sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
     statement::Statement,
 };
-use gpui::{AsyncWindowContext, Entity, WeakEntity, WindowId};
+use gpui::{AppContext as _, AsyncWindowContext, Entity, WeakEntity, WindowId};
 
 use language::{Toolchain, ToolchainScope};
 use project::{
-    Project, ProjectGroupKey, bookmark_store::SerializedBookmark,
+    Project, ProjectGroupKey, ProjectPath, bookmark_store::SerializedBookmark,
     debugger::breakpoint_store::SourceBreakpoint,
 };
 use remote::RemoteConnectionOptions;
@@ -256,6 +257,7 @@ impl SerializedPaneGroup {
         project: &Entity<Project>,
         workspace_id: WorkspaceId,
         workspace: WeakEntity<Workspace>,
+        eager_paths: &[Option<ProjectPath>],
         cx: &mut AsyncWindowContext,
     ) -> Option<(
         Member,
@@ -273,7 +275,7 @@ impl SerializedPaneGroup {
                 let mut items = Vec::new();
                 for child in children {
                     if let Some((new_member, active_pane, new_items)) = child
-                        .deserialize(project, workspace_id, workspace.clone(), cx)
+                        .deserialize(project, workspace_id, workspace.clone(), eager_paths, cx)
                         .await
                     {
                         members.push(new_member);
@@ -304,7 +306,14 @@ impl SerializedPaneGroup {
                     .log_err()?;
                 let active = serialized_pane.active;
                 let new_items = serialized_pane
-                    .deserialize_to(project, &pane, workspace_id, workspace.clone(), cx)
+                    .deserialize_to(
+                        project,
+                        &pane,
+                        workspace_id,
+                        workspace.clone(),
+                        eager_paths,
+                        cx,
+                    )
                     .await
                     .context("Could not deserialize pane)")
                     .log_err()?;
@@ -355,6 +364,7 @@ impl SerializedPane {
         pane: &WeakEntity<Pane>,
         workspace_id: WorkspaceId,
         workspace: WeakEntity<Workspace>,
+        eager_paths: &[Option<ProjectPath>],
         cx: &mut AsyncWindowContext,
     ) -> Result<Vec<Option<Box<dyn ItemHandle>>>> {
         let mut item_tasks = Vec::new();
@@ -363,6 +373,40 @@ impl SerializedPane {
         for (index, item) in self.children.iter().enumerate() {
             let project = project.clone();
             item_tasks.push(pane.update_in(cx, |_, window, cx| {
+                if cfg!(target_family = "wasm")
+                    && !item.active
+                    && project.read(cx).remote_client().is_some()
+                    && let Some(path) = SerializableItemRegistry::deferred_file_path(
+                        &item.kind,
+                        workspace_id,
+                        item.item_id,
+                        cx,
+                    )
+                    && let Some((worktree, relative)) = project.read(cx).find_worktree(&path, cx)
+                {
+                    let project_path = ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: relative,
+                    };
+                    if !eager_paths
+                        .iter()
+                        .flatten()
+                        .any(|path| path == &project_path)
+                    {
+                        let deferred = cx.new(|cx| {
+                            DeferredItem::new(
+                                item.clone(),
+                                project,
+                                project_path,
+                                path,
+                                workspace.clone(),
+                                workspace_id,
+                                cx,
+                            )
+                        });
+                        return gpui::Task::ready(Ok(Box::new(deferred) as Box<dyn ItemHandle>));
+                    }
+                }
                 SerializableItemRegistry::deserialize(
                     &item.kind,
                     project,

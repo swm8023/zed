@@ -131,6 +131,27 @@ impl TextFinder {
     ) {
         pub use zed_actions::text_finder::Toggle;
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
+            if cfg!(target_family = "wasm")
+                && workspace.project().read(cx).remote_client().is_some()
+            {
+                let mut config = workspace::DeploySearch::default();
+                if let Some(seed) = Self::seed_query(workspace, window, cx) {
+                    let options = seed.options.unwrap_or_default();
+                    config.query = Some(seed.query.into_query(options));
+                    if seed.options.is_some() {
+                        config.case_sensitive =
+                            Some(options.contains(SearchOptions::CASE_SENSITIVE));
+                        config.whole_word = Some(options.contains(SearchOptions::WHOLE_WORD));
+                        config.regex = Some(options.contains(SearchOptions::REGEX));
+                        config.include_ignored =
+                            Some(options.contains(SearchOptions::INCLUDE_IGNORED));
+                    }
+                }
+                crate::search_panel::SearchPanel::open_query_in_editor(
+                    workspace, &config, true, window, cx,
+                );
+                return;
+            }
             let Some(text_picker) = workspace.active_modal::<Self>(cx) else {
                 let seed_query = Self::seed_query(workspace, window, cx);
                 Self::open(seed_query, window, cx).detach();

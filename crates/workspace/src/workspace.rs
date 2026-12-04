@@ -1,4 +1,5 @@
 pub mod active_file_name;
+mod deferred_item;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -46,6 +47,7 @@ use client::{
     proto::{self, ErrorCode, PanelId, PeerId},
 };
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
+use deferred_item::DeferredItem;
 use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
 use fs::Fs;
 use futures::{
@@ -1333,6 +1335,7 @@ struct SerializableItemDescriptor {
         &mut Context<Pane>,
     ) -> Task<Result<Box<dyn ItemHandle>>>,
     cleanup: fn(WorkspaceId, Vec<ItemId>, &mut Window, &mut App) -> Task<Result<()>>,
+    deferred_file_path: fn(WorkspaceId, ItemId, &App) -> Option<PathBuf>,
     view_to_serializable_item: fn(AnyView) -> Box<dyn SerializableItemHandle>,
 }
 
@@ -1362,6 +1365,16 @@ impl SerializableItemRegistry {
         };
 
         (descriptor.deserialize)(project, workspace, workspace_id, item_item, window, cx)
+    }
+
+    fn deferred_file_path(
+        item_kind: &str,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        cx: &App,
+    ) -> Option<PathBuf> {
+        let descriptor = Self::descriptor(item_kind, cx)?;
+        (descriptor.deferred_file_path)(workspace_id, item_id, cx)
     }
 
     fn cleanup(
@@ -1409,6 +1422,7 @@ pub fn register_serializable_item<I: SerializableItem>(cx: &mut App) {
         cleanup: |workspace_id, loaded_items, window, cx| {
             I::cleanup(workspace_id, loaded_items, window, cx)
         },
+        deferred_file_path: I::deferred_file_path,
         view_to_serializable_item: |view| Box::new(view.downcast::<I>().unwrap()),
     };
     registry
@@ -7711,7 +7725,13 @@ impl Workspace {
             // Traverse the splits tree and add to things
             if let Some((group, active_pane, items)) = serialized_workspace
                 .center_group
-                .deserialize(&project, serialized_workspace.id, workspace.clone(), cx)
+                .deserialize(
+                    &project,
+                    serialized_workspace.id,
+                    workspace.clone(),
+                    &paths_to_open,
+                    cx,
+                )
                 .await
             {
                 center_items = Some(items);
@@ -7723,10 +7743,18 @@ impl Workspace {
             let mut all_deserialized_items = Vec::default();
             cx.update(|_, cx| {
                 for item in center_items.unwrap_or_default().into_iter().flatten() {
-                    if let Some(serializable_item_handle) = item.to_serializable_item_handle(cx) {
+                    if let Some(deferred) = item.downcast::<DeferredItem>() {
+                        let original = &deferred.read(cx).record;
                         item_ids_by_kind
-                            .entry(serializable_item_handle.serialized_item_kind())
-                            .or_insert(Vec::new())
+                            .entry(original.kind.clone())
+                            .or_insert_with(Vec::new)
+                            .push(original.item_id);
+                    } else if let Some(serializable_item_handle) =
+                        item.to_serializable_item_handle(cx)
+                    {
+                        item_ids_by_kind
+                            .entry(Arc::from(serializable_item_handle.serialized_item_kind()))
+                            .or_insert_with(Vec::new)
                             .push(item.item_id().as_u64() as ItemId);
                     }
 
@@ -7811,7 +7839,7 @@ impl Workspace {
                     .into_iter()
                     .map(|(item_kind, loaded_items)| {
                         SerializableItemRegistry::cleanup(
-                            item_kind,
+                            &item_kind,
                             serialized_workspace.id,
                             loaded_items,
                             window,
@@ -10207,6 +10235,12 @@ fn serialize_pane_handle(
             .items()
             .enumerate()
             .filter_map(|(index, handle)| {
+                if let Some(deferred) = handle.downcast::<DeferredItem>() {
+                    let mut record = deferred.read(cx).record.clone();
+                    record.active = Some(handle.item_id()) == active_item_id;
+                    record.preview = pane.is_active_preview_item(handle.item_id());
+                    return Some(record);
+                }
                 let Some(handle) = handle.to_serializable_item_handle(cx) else {
                     if pinned_region.contains(&index) {
                         pinned_count -= 1;
@@ -17970,6 +18004,7 @@ mod tests {
                         &weak_pane,
                         WorkspaceId::from_i64(1),
                         workspace,
+                        &[],
                         cx,
                     )
                     .await

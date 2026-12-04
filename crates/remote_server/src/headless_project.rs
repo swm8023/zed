@@ -19,7 +19,7 @@ use project::{
     ProjectEnvironment, ProjectPath, ToolchainStore, WorktreeId,
     buffer_store::{BufferStore, BufferStoreEvent},
     debugger::{breakpoint_store::BreakpointStore, dap_store::DapStore},
-    git_store::GitStore,
+    git_store::{GitStore, GitStoreEvent, RepositoryEvent},
     image_store::ImageId,
     lsp_store::log_store::{
         self, GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind,
@@ -28,7 +28,7 @@ use project::{
     search::SearchQuery,
     task_store::TaskStore,
     trusted_worktrees::{PathTrust, RemoteHostLocation, TrustedWorktrees},
-    worktree_store::{WorktreeIdCounter, WorktreeStore},
+    worktree_store::{WorktreeIdCounter, WorktreeStore, WorktreeStoreEvent},
 };
 use rpc::{
     AnyProtoClient, TypedEnvelope,
@@ -46,7 +46,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use terminal::terminal_settings::TerminalSettings;
@@ -80,6 +80,8 @@ pub struct HeadlessProject {
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
     active_file_search: Option<(u64, Arc<AtomicBool>)>,
+    observed_directories: HashMap<WorktreeId, HashSet<Arc<RelPath>>>,
+    directory_epoch: u128,
     initial_extensions_ready: Shared<Task<()>>,
     desktop_extensions_dir: Option<PathBuf>,
 }
@@ -338,6 +340,10 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_get_extension_grammar);
         session.add_request_handler(cx.weak_entity(), Self::handle_find_project_files);
         session.add_request_handler(cx.weak_entity(), Self::handle_read_project_directory);
+        session.add_request_handler(cx.weak_entity(), Self::handle_read_project_path_entries);
+        session.add_entity_message_handler(Self::handle_pause_project_directory);
+        session.add_entity_message_handler(Self::handle_set_browser_project_view);
+        session.add_request_handler(cx.weak_entity(), Self::handle_find_buffer_matches);
         session.add_request_handler(
             cx.weak_entity(),
             Self::handle_get_extension_language_queries,
@@ -349,6 +355,12 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_open_buffer_by_path);
         session.add_entity_request_handler(Self::handle_open_new_buffer);
         session.add_entity_request_handler(Self::handle_find_search_candidates);
+        session.add_entity_stream_request_handler(Self::handle_search_project_previews);
+        session.add_request_handler(cx.weak_entity(), Self::handle_read_project_search_context);
+        session.add_request_handler(
+            cx.weak_entity(),
+            Self::handle_replace_project_search_matches,
+        );
         session.add_entity_request_handler(Self::handle_open_server_settings);
         session.add_entity_request_handler(Self::handle_get_directory_environment);
         session.add_entity_request_handler(Self::handle_get_terminal_shell);
@@ -362,6 +374,22 @@ impl HeadlessProject {
         session.add_entity_message_handler(Self::handle_cancel_project_file_search);
         session.add_entity_request_handler(BufferStore::handle_update_buffer);
         session.add_entity_message_handler(BufferStore::handle_close_buffer);
+        cx.subscribe(&worktree_store, Self::on_directory_change)
+            .detach();
+        cx.subscribe(&git_store, |project, _, event, _| {
+            if matches!(
+                event,
+                GitStoreEvent::RepositoryAdded
+                    | GitStoreEvent::RepositoryRemoved(_)
+                    | GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, _)
+                    | GitStoreEvent::DiffBaseChanged(_)
+            ) {
+                for (&id, paths) in &project.observed_directories {
+                    project.invalidate_visible_directories(id, paths.iter().map(AsRef::as_ref));
+                }
+            }
+        })
+        .detach();
 
         session.add_request_handler(
             extensions.downgrade(),
@@ -460,6 +488,11 @@ impl HeadlessProject {
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
             active_file_search: None,
+            observed_directories: HashMap::default(),
+            directory_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             initial_extensions_ready,
             desktop_extensions_dir,
         }
@@ -509,6 +542,21 @@ impl HeadlessProject {
                             cx,
                         );
                     });
+                }
+            }
+            LspStoreEvent::DiagnosticsUpdated { paths, .. } => {
+                let mut affected = HashMap::<WorktreeId, HashSet<&RelPath>>::default();
+                for path in paths {
+                    if let Some(observed) = self.observed_directories.get(&path.worktree_id) {
+                        affected.entry(path.worktree_id).or_default().extend(
+                            path.path
+                                .ancestors()
+                                .filter(|ancestor| observed.contains(*ancestor)),
+                        );
+                    }
+                }
+                for (id, directories) in affected {
+                    self.invalidate_visible_directories(id, directories.into_iter());
                 }
             }
             LspStoreEvent::SupplementaryLanguageServerAdded(id, name) => {
@@ -672,6 +720,56 @@ impl HeadlessProject {
                 }
             }
         };
+        if message.payload.directory_pages
+            && let Some(existing) = this.read_with(&cx, |project, cx| {
+                let store = project.worktree_store.read(cx);
+                let (worktree, relative) = store.find_worktree(&canonicalized, cx)?;
+                relative.is_empty().then_some(worktree)
+            })
+        {
+            let response = existing.read_with(&cx, |worktree, _| proto::AddWorktreeResponse {
+                worktree_id: worktree.id().to_proto(),
+                canonicalized_path: canonicalized.to_string_lossy().into_owned(),
+                root_repo_common_dir: worktree
+                    .root_repo_common_dir()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                root_repo_is_linked_worktree: worktree.root_repo_is_linked_worktree(),
+                directory_pages: true,
+            });
+            let worktree_id = WorktreeId::from_proto(response.worktree_id);
+            let peer = message.original_sender_id.unwrap_or(message.sender_id);
+            cx.spawn(async move |cx| {
+                this.update(cx, |project, cx| {
+                    project.observed_directories.remove(&worktree_id);
+                    project.git_store.update(cx, |store, cx| {
+                        store.set_browser_status_view(false, cx);
+                        store.shared(REMOTE_SERVER_PROJECT_ID, project.session.clone(), cx);
+                    });
+                    project.lsp_store.update(cx, |store, cx| {
+                        store.set_browser_diagnostics_view(false, cx)
+                    });
+                    project.buffer_store.update(cx, |store, _| {
+                        store.forget_shared_buffers_for(&peer);
+                        store.clear_peer_project_searches(peer);
+                    });
+                    if let Some((_, search)) = project.active_file_search.take() {
+                        search.store(true, Ordering::Release);
+                    }
+                    existing.update(cx, |worktree, _| worktree.stop_observing_updates());
+                    project.worktree_store.update(cx, |store, cx| {
+                        store.enable_directory_pages(worktree_id);
+                        store.send_project_updates(cx);
+                    });
+                    project.settings_observer.update(cx, |observer, cx| {
+                        observer.scope_browser_settings();
+                        observer.reset_browser_settings_paths(worktree_id);
+                        observer.shared(REMOTE_SERVER_PROJECT_ID, project.session.clone(), cx);
+                    });
+                });
+            })
+            .detach();
+            return Ok(response);
+        }
         let next_worktree_id = this
             .update(&mut cx, |this, cx| {
                 this.worktree_store
@@ -701,6 +799,7 @@ impl HeadlessProject {
                     .root_repo_common_dir()
                     .map(|p| p.to_string_lossy().into_owned()),
                 root_repo_is_linked_worktree: worktree.root_repo_is_linked_worktree(),
+                directory_pages: message.payload.directory_pages,
             }
         });
 
@@ -718,7 +817,20 @@ impl HeadlessProject {
         // receiving a response to AddWorktree.
         cx.spawn(async move |cx| {
             this.update(cx, |this, cx| {
+                if response.directory_pages {
+                    this.git_store
+                        .update(cx, |store, cx| store.set_browser_status_view(false, cx));
+                    this.lsp_store.update(cx, |store, cx| {
+                        store.set_browser_diagnostics_view(false, cx)
+                    });
+                    this.settings_observer.update(cx, |observer, _| {
+                        observer.scope_browser_settings();
+                    });
+                }
                 this.worktree_store.update(cx, |worktree_store, cx| {
+                    if response.directory_pages {
+                        worktree_store.enable_directory_pages(next_worktree_id);
+                    }
                     worktree_store.add(&worktree, cx);
                 });
             });
@@ -751,8 +863,13 @@ impl HeadlessProject {
             this.read_with(&cx, |this, _| this.initial_extensions_ready.clone());
         initial_extensions_ready.await;
         let worktree_id = WorktreeId::from_proto(message.payload.worktree_id);
-        let path = RelPath::from_unix_str(&message.payload.path)?.into();
+        let path: Arc<RelPath> = RelPath::from_unix_str(&message.payload.path)?.into();
         let (buffer_store, buffer) = this.update(&mut cx, |this, cx| {
+            if let Some(parent) = path.parent() {
+                this.settings_observer.update(cx, |observer, cx| {
+                    observer.observe_browser_settings_path(worktree_id, parent, cx);
+                });
+            }
             let buffer_store = this.buffer_store.clone();
             let buffer = this.buffer_store.update(cx, |buffer_store, cx| {
                 buffer_store.open_buffer(ProjectPath { worktree_id, path }, cx)
@@ -1228,6 +1345,117 @@ impl HeadlessProject {
         Ok(proto::Ack {})
     }
 
+    async fn handle_find_buffer_matches(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::FindBufferMatches>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::FindBufferMatchesResponse> {
+        use language::proto::{deserialize_version, serialize_anchor_range};
+
+        let request = envelope.payload;
+        let remote_version = request.buffer.context("Missing buffer version")?;
+        let buffer_id = text::BufferId::new(remote_version.id)?;
+        let version = deserialize_version(&remote_version.version);
+        let query = request.query.context("Missing search query")?;
+        anyhow::ensure!(query.query.len() <= 64 * 1024, "Search query is too long");
+        let query = SearchQuery::from_proto(query, PathStyle::local())?;
+        let buffer = this
+            .read_with(&cx, |this, cx| this.buffer_store.read(cx).get(buffer_id))
+            .context("No such open buffer")?;
+        let wait = buffer.update(&mut cx, |buffer, _| {
+            buffer.wait_for_version(version.clone())
+        });
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
+        futures::pin_mut!(wait, timeout);
+        let stale = || proto::FindBufferMatchesResponse {
+            buffer: Some(remote_version.clone()),
+            stale: true,
+            ..Default::default()
+        };
+        match futures::future::select(wait, timeout).await {
+            futures::future::Either::Left((result, _)) => result?,
+            futures::future::Either::Right(_) => return Ok(stale()),
+        }
+        let snapshot = buffer.read_with(&cx, |buffer, _| buffer.snapshot());
+        if snapshot.version() != &version {
+            return Ok(stale());
+        }
+
+        let start = usize::try_from(request.start)?;
+        let end = usize::try_from(request.end)?;
+        anyhow::ensure!(
+            start <= end
+                && end <= snapshot.len()
+                && snapshot.clip_offset(start, text::Bias::Left) == start
+                && snapshot.clip_offset(end, text::Bias::Left) == end,
+            "Invalid buffer search range"
+        );
+        cx.background_spawn(async move {
+            let matches = query.search(&snapshot, Some(start..end)).await;
+            let limit = project::Search::MAX_SEARCH_RESULT_RANGES;
+            Ok(proto::FindBufferMatchesResponse {
+                buffer: Some(remote_version),
+                truncated: matches.len() > limit,
+                matches: matches
+                    .into_iter()
+                    .take(limit)
+                    .map(|range| {
+                        serialize_anchor_range(
+                            snapshot.anchor_after(start + range.start)
+                                ..snapshot.anchor_before(start + range.end),
+                        )
+                    })
+                    .collect(),
+                stale: false,
+            })
+        })
+        .await
+    }
+
+    async fn handle_read_project_path_entries(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReadProjectPathEntries>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::ReadProjectPathEntriesResponse> {
+        let request = envelope.payload;
+        anyhow::ensure!(request.path.len() <= 4096, "Project path is too long");
+        let path: Arc<RelPath> = RelPath::from_unix_str(&request.path)?.into();
+        let worktree = this
+            .read_with(&cx, |this, cx| {
+                this.worktree_store
+                    .read(cx)
+                    .worktree_for_id(WorktreeId::from_proto(request.worktree_id), cx)
+            })
+            .context("Unknown worktree")?;
+        let refresh = worktree.update(&mut cx, |worktree, cx| {
+            if worktree.entry_for_path(&path).is_none() {
+                worktree
+                    .as_local()
+                    .map(|local| local.refresh_entry(path.clone(), None, cx))
+            } else {
+                None
+            }
+        });
+        if let Some(refresh) = refresh {
+            refresh.await?;
+        }
+        worktree.read_with(&cx, |worktree, _| {
+            let mut response = proto::ReadProjectPathEntriesResponse::default();
+            let mut bytes = 0;
+            for path in path.ancestors() {
+                let entry = proto::Entry::from(
+                    worktree
+                        .entry_for_path(path)
+                        .context("Path is unavailable")?,
+                );
+                bytes += entry.encoded_len() + 6;
+                anyhow::ensure!(bytes <= 64 * 1024, "Project path exceeds the reveal limit");
+                response.entries.push(entry);
+            }
+            Ok(response)
+        })
+    }
+
     async fn handle_read_project_directory(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::ReadProjectDirectory>,
@@ -1235,10 +1463,11 @@ impl HeadlessProject {
     ) -> Result<proto::ReadProjectDirectoryResponse> {
         let request = envelope.payload;
         let path: Arc<RelPath> = RelPath::from_unix_str(&request.path)?.into();
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
         let worktree = this.read_with(&cx, |this, cx| {
             this.worktree_store
                 .read(cx)
-                .worktree_for_id(WorktreeId::from_proto(request.worktree_id), cx)
+                .worktree_for_id(worktree_id, cx)
         });
         let worktree = worktree.context("Unknown worktree")?;
         let scan = worktree.update(&mut cx, |worktree, cx| {
@@ -1255,10 +1484,39 @@ impl HeadlessProject {
                     .flatten(),
             )
         })?;
+        this.update(&mut cx, |this, cx| {
+            let directories = this.observed_directories.entry(worktree_id).or_default();
+            if directories.len() < 1024 {
+                directories.insert(path.clone());
+            }
+            this.settings_observer.update(cx, |observer, cx| {
+                observer.observe_browser_settings_path(worktree_id, &path, cx);
+            });
+        });
         if let Some(scan) = scan {
             scan.await?;
         }
         let snapshot = worktree.read_with(&cx, |worktree, _| worktree.snapshot());
+        let (repositories, diagnostics, epoch) = this.read_with(&cx, |this, cx| {
+            let repositories = this.git_store.read(cx).display_repo_snapshots(cx);
+            let mut diagnostics = HashMap::<Arc<RelPath>, (usize, usize)>::default();
+            for (file, _, summary) in this.lsp_store.read(cx).diagnostic_summaries(false, cx) {
+                if file.worktree_id == worktree_id && file.path.starts_with(&path) {
+                    for ancestor in file
+                        .path
+                        .ancestors()
+                        .take_while(|ancestor| ancestor.starts_with(&path))
+                    {
+                        if ancestor == path.as_ref() || ancestor.parent() == Some(&path) {
+                            let counts = diagnostics.entry(ancestor.into()).or_default();
+                            counts.0 += summary.error_count;
+                            counts.1 += summary.warning_count;
+                        }
+                    }
+                }
+            }
+            (repositories, diagnostics, this.directory_epoch)
+        });
         cx.background_spawn(async move {
             const PAGE_ENTRIES: usize = 256;
             const PAGE_BYTES: usize = 80 * 1024;
@@ -1292,8 +1550,46 @@ impl HeadlessProject {
                 )
             });
 
+            let status = |entry: &worktree::Entry| {
+                let path = snapshot.absolutize(&entry.path);
+                let git = repositories
+                    .values()
+                    .filter_map(|repository| {
+                        Some((repository, repository.abs_path_to_repo_path(&path)?))
+                    })
+                    .max_by_key(|(repository, _)| {
+                        repository.work_directory_abs_path.as_os_str().len()
+                    })
+                    .map(|(repository, path)| {
+                        repository.status_summary_for_path(&path, entry.is_dir())
+                    })
+                    .unwrap_or_default();
+                let (errors, warnings) = diagnostics.get(&entry.path).copied().unwrap_or_default();
+                (git.count > 0 || errors > 0 || warnings > 0).then_some(
+                    proto::ProjectDirectoryEntryStatus {
+                        entry_id: entry.id.to_proto(),
+                        index_added: git.index.added as u32,
+                        index_modified: git.index.modified as u32,
+                        index_deleted: git.index.deleted as u32,
+                        worktree_added: git.worktree.added as u32,
+                        worktree_modified: git.worktree.modified as u32,
+                        worktree_deleted: git.worktree.deleted as u32,
+                        untracked: git.untracked as u32,
+                        conflict: git.conflict as u32,
+                        git_count: git.count as u32,
+                        error_count: errors as u32,
+                        warning_count: warnings as u32,
+                    },
+                )
+            };
+            let directory_status = status(directory);
             let directory = proto::Entry::from(directory);
+            let entries = entries
+                .into_iter()
+                .map(|entry| (proto::Entry::from(entry), status(entry)))
+                .collect::<Vec<_>>();
             let mut digest = Sha256::new();
+            digest.update(epoch.to_le_bytes());
             digest.update(snapshot.abs_path().to_string_lossy().as_bytes());
             digest.update(request.worktree_id.to_le_bytes());
             digest.update([request.hide_ignored.into(), request.hide_hidden.into()]);
@@ -1301,9 +1597,15 @@ impl HeadlessProject {
             digest.update(request.sort_order.to_le_bytes());
             let mut encoded = directory.encode_length_delimited_to_vec();
             digest.update(&encoded);
-            for entry in &entries {
+            if let Some(status) = &directory_status {
+                digest.update(status.encode_length_delimited_to_vec());
+            }
+            for (entry, status) in &entries {
                 encoded.clear();
-                proto::Entry::from(*entry).encode_length_delimited(&mut encoded)?;
+                entry.encode_length_delimited(&mut encoded)?;
+                if let Some(status) = status {
+                    status.encode_length_delimited(&mut encoded)?;
+                }
                 digest.update(&encoded);
             }
             let version = hex::encode(digest.finalize());
@@ -1314,7 +1616,7 @@ impl HeadlessProject {
                     let after = request.after.as_deref()?;
                     entries
                         .iter()
-                        .position(|entry| entry.path.as_unix_str() == after)
+                        .position(|(entry, _)| entry.path == after)
                         .map(|index| index + 1)
                 })
                 .flatten();
@@ -1330,10 +1632,13 @@ impl HeadlessProject {
                 return Ok(response);
             }
 
+            response.statuses.extend(directory_status);
             let mut bytes = response.encoded_len();
-            for entry in entries.into_iter().skip(start_index.unwrap_or(0)) {
-                let entry = proto::Entry::from(entry);
+            for (entry, status) in entries.into_iter().skip(start_index.unwrap_or(0)) {
                 bytes += entry.encoded_len() + 6;
+                if let Some(status) = &status {
+                    bytes += status.encoded_len() + 6;
+                }
                 if response.children.len() == PAGE_ENTRIES || bytes > PAGE_BYTES {
                     let last = response
                         .children
@@ -1343,10 +1648,117 @@ impl HeadlessProject {
                     break;
                 }
                 response.children.push(entry);
+                response.statuses.extend(status);
             }
             Ok(response)
         })
         .await
+    }
+
+    async fn handle_set_browser_project_view(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::SetBrowserProjectView>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |project, cx| {
+            if let Some(git) = envelope.payload.git {
+                project
+                    .git_store
+                    .update(cx, |store, cx| store.set_browser_status_view(git, cx));
+            }
+            if let Some(diagnostics) = envelope.payload.diagnostics {
+                project.lsp_store.update(cx, |store, cx| {
+                    store.set_browser_diagnostics_view(diagnostics, cx)
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn invalidate_visible_directories<'a>(
+        &self,
+        worktree_id: WorktreeId,
+        paths: impl Iterator<Item = &'a RelPath>,
+    ) {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for path in paths {
+            let path = path.as_unix_str();
+            if bytes + path.len() + 6 > 48 * 1024 && !batch.is_empty() {
+                self.session
+                    .send(proto::ProjectDirectoriesChanged {
+                        project_id: REMOTE_SERVER_PROJECT_ID,
+                        worktree_id: worktree_id.to_proto(),
+                        paths: mem::take(&mut batch),
+                    })
+                    .log_err();
+                bytes = 0;
+            }
+            batch.push(path.to_owned());
+            bytes += path.len() + 6;
+        }
+        if !batch.is_empty() {
+            self.session
+                .send(proto::ProjectDirectoriesChanged {
+                    project_id: REMOTE_SERVER_PROJECT_ID,
+                    worktree_id: worktree_id.to_proto(),
+                    paths: batch,
+                })
+                .log_err();
+        }
+    }
+
+    async fn handle_pause_project_directory(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::PauseProjectDirectory>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        let path = RelPath::from_unix_str(&envelope.payload.path)?;
+        this.update(&mut cx, |this, _| {
+            if let Some(directories) = this
+                .observed_directories
+                .get_mut(&WorktreeId::from_proto(envelope.payload.worktree_id))
+            {
+                directories.retain(|observed| !observed.starts_with(path));
+            }
+        });
+        Ok(())
+    }
+
+    fn on_directory_change(
+        &mut self,
+        _: Entity<WorktreeStore>,
+        event: &WorktreeStoreEvent,
+        _: &mut Context<Self>,
+    ) {
+        match event {
+            WorktreeStoreEvent::WorktreeUpdatedEntries(id, entries) => {
+                let Some(directories) = self.observed_directories.get(id) else {
+                    return;
+                };
+                let paths = entries
+                    .iter()
+                    .filter_map(|(path, _, _)| path.parent())
+                    .filter(|parent| directories.contains(*parent))
+                    .collect::<HashSet<_>>();
+                if !paths.is_empty() {
+                    self.session
+                        .send(proto::ProjectDirectoriesChanged {
+                            project_id: REMOTE_SERVER_PROJECT_ID,
+                            worktree_id: id.to_proto(),
+                            paths: paths
+                                .into_iter()
+                                .map(|path| path.as_unix_str().to_owned())
+                                .collect(),
+                        })
+                        .log_err();
+                }
+            }
+            WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                self.observed_directories.remove(worktree_id);
+            }
+            _ => {}
+        }
     }
 
     async fn handle_find_project_files(
@@ -1392,6 +1804,55 @@ impl HeadlessProject {
                 .collect::<Vec<_>>();
             (candidates, indexing)
         });
+        let fs = this.read_with(&cx, |this, _| this.fs.clone());
+        let mut exact_matches = Vec::new();
+        if request.query.contains(['/', '\\'])
+            && let Ok(query_path) = RelPath::new(Path::new(&request.query), PathStyle::local())
+        {
+            for candidate in &candidates {
+                let snapshot = &candidate.snapshot;
+                let path = if request.include_root_name {
+                    query_path
+                        .strip_prefix(snapshot.root_name())
+                        .unwrap_or(&query_path)
+                } else {
+                    &query_path
+                };
+                if path.is_empty()
+                    || !fs
+                        .metadata(&snapshot.absolutize(path))
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|metadata| !metadata.is_dir)
+                {
+                    continue;
+                }
+                let path_prefix = if request.include_root_name {
+                    Arc::from(snapshot.root_name())
+                } else {
+                    RelPath::empty_arc()
+                };
+                let full_path = path_prefix.join(path);
+                let matched_start = full_path
+                    .as_unix_str()
+                    .len()
+                    .saturating_sub(query_path.as_unix_str().len());
+                exact_matches.push(fuzzy_nucleo::PathMatch {
+                    score: f64::INFINITY,
+                    positions: full_path
+                        .as_unix_str()
+                        .char_indices()
+                        .filter_map(|(offset, _)| (offset >= matched_start).then_some(offset))
+                        .collect(),
+                    worktree_id: snapshot.id().to_usize(),
+                    path: Arc::from(path),
+                    path_prefix,
+                    is_dir: false,
+                    distance_to_relative_ancestor: usize::MAX,
+                });
+            }
+        }
         let matches = fuzzy_nucleo::match_path_sets(
             &candidates,
             &request.query,
@@ -1422,7 +1883,11 @@ impl HeadlessProject {
             return Ok(response);
         }
         let mut bytes = 0;
-        for file in matches {
+        let mut seen = HashSet::default();
+        for file in exact_matches.into_iter().chain(matches) {
+            if !seen.insert((file.worktree_id, file.path.clone())) {
+                continue;
+            }
             let result = proto::ProjectFileMatch {
                 project_path: Some(proto::ProjectPath {
                     worktree_id: WorktreeId::from_usize(file.worktree_id).to_proto(),

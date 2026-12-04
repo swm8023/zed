@@ -28,12 +28,13 @@ use git::{
     BISECT_LOG, COMMIT_MESSAGE, DOT_GIT, FETCH_HEAD, FSMONITOR_DAEMON, GC_PID, GITIGNORE,
     HOOKS_DIR, INFO_DIR, LFS_DIR, LOGS_DIR, LOGS_REF_STASH, OBJECTS_DIR, ORIG_HEAD,
     REBASE_APPLY_DIR, REBASE_MERGE_DIR, REFS_DIR, REFTABLE_DIR, REPO_EXCLUDE, SEQUENCER_DIR,
-    status::GitSummary,
+    status::{GitSummary, TrackedSummary},
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::Priority;
 use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Task,
+    TaskExt,
 };
 pub use ignore::{IgnoreKind, IgnoreStack};
 use language::DiskState;
@@ -51,7 +52,9 @@ use rpc::{
     proto::{self, split_worktree_update},
 };
 pub use settings::WorktreeId;
-use settings::{Settings, SettingsLocation, SettingsStore};
+use settings::{
+    ProjectPanelSortMode, ProjectPanelSortOrder, Settings, SettingsLocation, SettingsStore,
+};
 use smallvec::{SmallVec, smallvec};
 use std::{
     any::Any,
@@ -203,6 +206,33 @@ pub struct RemoteWorktree {
     visible: bool,
     disconnected: bool,
     received_initial_update: bool,
+    directory_pages: Option<HashMap<Arc<RelPath>, RemoteDirectoryPage>>,
+    directory_page_options: DirectoryPageOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryPageOptions {
+    pub hide_ignored: bool,
+    pub hide_hidden: bool,
+    pub sort_mode: ProjectPanelSortMode,
+    pub sort_order: ProjectPanelSortOrder,
+}
+
+#[derive(Default)]
+struct RemoteDirectoryPage {
+    version: Option<String>,
+    next_after: Option<String>,
+    children: HashSet<ProjectEntryId>,
+    loading: bool,
+    observed: bool,
+    refresh_after_load: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct BrowserEntryStatus {
+    pub git: GitSummary,
+    pub error_count: usize,
+    pub warning_count: usize,
 }
 
 #[derive(Clone)]
@@ -215,6 +245,7 @@ pub struct Snapshot {
     root_char_bag: CharBag,
     entries_by_path: SumTree<Entry>,
     entries_by_id: SumTree<PathEntry>,
+    browser_status: Option<Arc<HashMap<ProjectEntryId, BrowserEntryStatus>>>,
     root_repo_common_dir: Option<Arc<SanitizedPath>>,
     root_repo_is_linked_worktree: bool,
 
@@ -694,6 +725,8 @@ impl Worktree {
                 visible: worktree.visible,
                 disconnected: false,
                 received_initial_update: false,
+                directory_pages: None,
+                directory_page_options: DirectoryPageOptions::default(),
             };
 
             // Apply updates to a separate snapshot in a background task, then
@@ -729,6 +762,7 @@ impl Worktree {
                         let old_root_repo_common_dir = this.snapshot.root_repo_common_dir.clone();
                         let old_root_repo_is_linked_worktree =
                             this.snapshot.root_repo_is_linked_worktree;
+                        let previous_completed_scan = this.snapshot.completed_scan_id;
                         let mut changed_entries: Vec<(Arc<RelPath>, ProjectEntryId, PathChange)> =
                             Vec::new();
                         {
@@ -767,7 +801,10 @@ impl Worktree {
                             }
                         };
 
-                        if !changed_entries.is_empty() {
+                        if !changed_entries.is_empty()
+                            || (this.directory_pages.is_some()
+                                && this.completed_scan_id != previous_completed_scan)
+                        {
                             cx.emit(Event::UpdatedEntries(changed_entries.into()));
                         }
                         let is_first_update = !this.received_initial_update;
@@ -790,6 +827,7 @@ impl Worktree {
                                 break;
                             }
                         }
+                        this.refresh_directory_pages_after_scan(previous_completed_scan, cx);
                     })?;
                 }
                 anyhow::Ok(())
@@ -829,6 +867,156 @@ impl Worktree {
             Some(worktree)
         } else {
             None
+        }
+    }
+
+    pub fn browser_entry_status(&self, entry: ProjectEntryId) -> Option<BrowserEntryStatus> {
+        self.as_remote()?.snapshot.browser_status(entry)
+    }
+
+    pub fn uses_remote_directory_pages(&self) -> bool {
+        self.as_remote()
+            .is_some_and(|remote| remote.directory_pages.is_some())
+    }
+
+    pub fn enable_remote_directory_pages(&mut self, cx: &Context<Self>) {
+        if let Some(remote) = self.as_remote_mut()
+            && remote.directory_pages.is_none()
+        {
+            remote.directory_pages = Some(HashMap::default());
+            remote.refresh_directory_pages_after_scan(0, cx);
+        }
+    }
+
+    pub fn load_project_path_entries(
+        &mut self,
+        path: Arc<RelPath>,
+        cx: &Context<Self>,
+    ) -> Option<Task<Result<ProjectEntryId>>> {
+        let remote = self.as_remote_mut()?;
+        remote.directory_pages.as_ref()?;
+        let response = remote.client.request(proto::ReadProjectPathEntries {
+            worktree_id: remote.id().to_proto(),
+            path: path.as_unix_str().to_owned(),
+        });
+        Some(cx.spawn(async move |worktree, cx| {
+            let response = response.await?;
+            worktree.update(cx, |worktree, cx| {
+                let remote = worktree
+                    .as_remote_mut()
+                    .context("Expected remote worktree")?;
+                let mut lock = remote.background_snapshot.lock();
+                for entry in response.entries {
+                    lock.0.insert_entry(entry, &remote.file_scan_inclusions)?;
+                }
+                let selected = lock
+                    .0
+                    .entry_for_path(&path)
+                    .context("The file is no longer in this worktree")?
+                    .id;
+                remote.snapshot = lock.0.clone();
+                drop(lock);
+                cx.emit(Event::UpdatedEntries(Arc::default()));
+                cx.notify();
+                Ok(selected)
+            })?
+        }))
+    }
+
+    pub fn set_directory_page_options(
+        &mut self,
+        options: DirectoryPageOptions,
+        cx: &Context<Self>,
+    ) {
+        let Some(remote) = self.as_remote_mut() else {
+            return;
+        };
+        if remote.directory_page_options == options {
+            return;
+        }
+        remote.directory_page_options = options;
+        let Some(pages) = &mut remote.directory_pages else {
+            return;
+        };
+        let mut refresh = Vec::new();
+        for (path, page) in pages {
+            if page.observed {
+                if page.loading {
+                    page.refresh_after_load = true;
+                } else {
+                    refresh.push(path.clone());
+                }
+            }
+        }
+        for path in refresh {
+            remote
+                .load_directory_page(path, false, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub fn prefetch_directory_page_after(&mut self, entry: &RelPath, cx: &Context<Self>) {
+        let Some((remote, directory)) = self.as_remote_mut().zip(entry.parent()) else {
+            return;
+        };
+        if remote
+            .directory_pages
+            .as_ref()
+            .and_then(|pages| pages.get(directory))
+            .is_some_and(|page| {
+                page.observed && page.next_after.as_deref() == Some(entry.as_unix_str())
+            })
+        {
+            remote
+                .load_directory_page(directory.into(), true, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub fn pause_directory_pages(&mut self, directory: &RelPath) {
+        if let Some(remote) = self.as_remote_mut()
+            && let Some(pages) = &mut remote.directory_pages
+        {
+            for (path, page) in pages.iter_mut() {
+                if path.starts_with(directory) {
+                    page.observed = false;
+                }
+            }
+            remote
+                .client
+                .send(proto::PauseProjectDirectory {
+                    project_id: remote.project_id,
+                    worktree_id: remote.id().to_proto(),
+                    path: directory.as_unix_str().to_owned(),
+                })
+                .log_err();
+        }
+    }
+
+    pub fn notify_project_directories_changed(&mut self, paths: Vec<String>, cx: &Context<Self>) {
+        let Some(remote) = self.as_remote_mut() else {
+            return;
+        };
+        for path in paths {
+            let Some(path) = RelPath::from_unix_str(&path).log_err() else {
+                continue;
+            };
+            let Some(page) = remote
+                .directory_pages
+                .as_mut()
+                .and_then(|pages| pages.get_mut(path))
+            else {
+                continue;
+            };
+            if page.observed {
+                if page.loading {
+                    page.refresh_after_load = true;
+                } else {
+                    remote
+                        .load_directory_page(path.into(), false, cx)
+                        .detach_and_log_err(cx);
+                }
+            }
         }
     }
 
@@ -1123,6 +1311,10 @@ impl Worktree {
         match self {
             Worktree::Local(this) => this.expand_entry(entry_id, cx),
             Worktree::Remote(this) => {
+                if this.directory_pages.is_some() {
+                    let path = this.entry_for_id(entry_id)?.path.clone();
+                    return Some(this.load_directory_page(path, false, cx));
+                }
                 let response = this.client.request(proto::ExpandProjectEntry {
                     project_id: this.project_id,
                     entry_id: entry_id.to_proto(),
@@ -2209,6 +2401,31 @@ impl LocalWorktree {
         F: 'static + Send + Fn(proto::UpdateWorktree) -> Fut,
         Fut: 'static + Send + Future<Output = bool>,
     {
+        self.observe_updates_with_mode(project_id, false, cx, callback);
+    }
+
+    pub fn observe_directory_metadata<F, Fut>(
+        &mut self,
+        project_id: u64,
+        cx: &Context<Worktree>,
+        callback: F,
+    ) where
+        F: 'static + Send + Fn(proto::UpdateWorktree) -> Fut,
+        Fut: 'static + Send + Future<Output = bool>,
+    {
+        self.observe_updates_with_mode(project_id, true, cx, callback);
+    }
+
+    fn observe_updates_with_mode<F, Fut>(
+        &mut self,
+        project_id: u64,
+        directory_pages: bool,
+        cx: &Context<Worktree>,
+        callback: F,
+    ) where
+        F: 'static + Send + Fn(proto::UpdateWorktree) -> Fut,
+        Fut: 'static + Send + Future<Output = bool>,
+    {
         if let Some(observer) = self.update_observer.as_mut() {
             *observer.resume_updates.borrow_mut() = ();
             return;
@@ -2224,8 +2441,35 @@ impl LocalWorktree {
         let worktree_id = self.id.to_proto();
         let _maintain_remote_snapshot = cx.background_spawn(async move {
             let mut is_first = true;
+            let mut last_directory_scan = None;
             while let Some((snapshot, entry_changes)) = snapshots_rx.next().await {
-                let update = if is_first {
+                let update = if directory_pages {
+                    let mut update = snapshot.build_metadata_update(project_id, worktree_id);
+                    if is_first || entry_changes.iter().any(|(path, _, _)| path.is_empty()) {
+                        update
+                            .updated_entries
+                            .extend(snapshot.root_entry().map(proto::Entry::from));
+                        if update.updated_entries.is_empty() {
+                            update
+                                .removed_entries
+                                .extend(entry_changes.iter().filter_map(|(path, id, change)| {
+                                    (path.is_empty() && *change == PathChange::Removed)
+                                        .then_some(id.to_proto())
+                                }));
+                        }
+                    }
+                    let scan = (update.scan_id, update.is_last_update);
+                    if !is_first
+                        && last_directory_scan == Some(scan)
+                        && update.updated_entries.is_empty()
+                        && update.removed_entries.is_empty()
+                    {
+                        continue;
+                    }
+                    last_directory_scan = Some(scan);
+                    is_first = false;
+                    update
+                } else if is_first {
                     is_first = false;
                     snapshot.build_initial_update(project_id, worktree_id)
                 } else {
@@ -2301,6 +2545,181 @@ impl RemoteWorktree {
 
     pub fn client(&self) -> AnyProtoClient {
         self.client.clone()
+    }
+
+    fn refresh_directory_pages_after_scan(
+        &mut self,
+        previous_completed_scan: usize,
+        cx: &Context<Worktree>,
+    ) {
+        let Some(pages) = &self.directory_pages else {
+            return;
+        };
+        if self.root_entry().is_none_or(|entry| !entry.is_dir()) {
+            return;
+        }
+        if pages.is_empty() {
+            self.load_directory_page(RelPath::empty_arc(), false, cx)
+                .detach_and_log_err(cx);
+        } else if previous_completed_scan < self.completed_scan_id {
+            let observed_paths: Vec<_> = pages
+                .iter()
+                .filter(|(_, page)| page.observed)
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in observed_paths {
+                self.load_directory_page(path, false, cx)
+                    .detach_and_log_err(cx);
+            }
+        }
+    }
+
+    fn load_directory_page(
+        &mut self,
+        path: Arc<RelPath>,
+        next_page: bool,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<()>> {
+        let worktree_id = self.id().to_proto();
+        let Some(pages) = &mut self.directory_pages else {
+            return Task::ready(Ok(()));
+        };
+        let page = pages.entry(path.clone()).or_default();
+        page.observed = true;
+        if page.loading || (next_page && page.next_after.is_none()) {
+            return Task::ready(Ok(()));
+        }
+        let after = if next_page {
+            page.next_after.clone()
+        } else {
+            None
+        };
+        let options = self.directory_page_options;
+        let sort_mode = match options.sort_mode {
+            ProjectPanelSortMode::DirectoriesFirst => {
+                proto::ProjectDirectorySortMode::DirectoriesFirst
+            }
+            ProjectPanelSortMode::Mixed => proto::ProjectDirectorySortMode::Mixed,
+            ProjectPanelSortMode::FilesFirst => proto::ProjectDirectorySortMode::FilesFirst,
+        };
+        let sort_order = match options.sort_order {
+            ProjectPanelSortOrder::Default => proto::ProjectDirectorySortOrder::Natural,
+            ProjectPanelSortOrder::Upper => proto::ProjectDirectorySortOrder::Upper,
+            ProjectPanelSortOrder::Lower => proto::ProjectDirectorySortOrder::Lower,
+            ProjectPanelSortOrder::Unicode => proto::ProjectDirectorySortOrder::Unicode,
+            ProjectPanelSortOrder::Extension => proto::ProjectDirectorySortOrder::Extension,
+        };
+        let response = self.client.request(proto::ReadProjectDirectory {
+            worktree_id,
+            path: path.as_unix_str().to_owned(),
+            hide_ignored: options.hide_ignored,
+            hide_hidden: options.hide_hidden,
+            sort_mode: sort_mode.into(),
+            sort_order: sort_order.into(),
+            known_version: page.version.clone(),
+            after,
+        });
+        page.loading = true;
+        cx.spawn(async move |worktree, cx| {
+            let response = response.await;
+            worktree.update(cx, |worktree, cx| {
+                let remote = worktree
+                    .as_remote_mut()
+                    .context("Expected remote worktree")?;
+                let result = remote.apply_directory_page(path.clone(), next_page, response, cx);
+                if let Some(page) = remote
+                    .directory_pages
+                    .as_mut()
+                    .and_then(|pages| pages.get_mut(&path))
+                    && mem::take(&mut page.refresh_after_load)
+                    && page.observed
+                {
+                    remote
+                        .load_directory_page(path, false, cx)
+                        .detach_and_log_err(cx);
+                }
+                result
+            })?
+        })
+    }
+
+    fn apply_directory_page(
+        &mut self,
+        path: Arc<RelPath>,
+        next_page: bool,
+        response: Result<proto::ReadProjectDirectoryResponse>,
+        cx: &mut Context<Worktree>,
+    ) -> Result<()> {
+        let Some(pages) = &mut self.directory_pages else {
+            return Ok(());
+        };
+        let Some(page) = pages.get_mut(&path) else {
+            return Ok(());
+        };
+        page.loading = false;
+        let response = response?;
+        if response.unchanged {
+            return Ok(());
+        }
+        let mut projected_entries = response
+            .children
+            .iter()
+            .map(|entry| ProjectEntryId::from_proto(entry.id))
+            .collect::<HashSet<_>>();
+        let mut lock = self.background_snapshot.lock();
+        let snapshot = &mut lock.0;
+        if next_page && !response.reset_cursor {
+            projected_entries.extend(page.children.iter().copied());
+        } else {
+            for removed in page.children.difference(&projected_entries) {
+                snapshot.delete_entry(*removed);
+                if let Some(status) = &mut snapshot.browser_status {
+                    Arc::make_mut(status).remove(removed);
+                }
+            }
+        }
+        let status = Arc::make_mut(snapshot.browser_status.get_or_insert_with(Default::default));
+        for entry in response.directory.iter().chain(&response.children) {
+            status.insert(
+                ProjectEntryId::from_proto(entry.id),
+                BrowserEntryStatus::default(),
+            );
+        }
+        for entry in response.statuses {
+            status.insert(
+                ProjectEntryId::from_proto(entry.entry_id),
+                BrowserEntryStatus {
+                    git: GitSummary {
+                        index: TrackedSummary {
+                            added: entry.index_added as usize,
+                            modified: entry.index_modified as usize,
+                            deleted: entry.index_deleted as usize,
+                        },
+                        worktree: TrackedSummary {
+                            added: entry.worktree_added as usize,
+                            modified: entry.worktree_modified as usize,
+                            deleted: entry.worktree_deleted as usize,
+                        },
+                        untracked: entry.untracked as usize,
+                        conflict: entry.conflict as usize,
+                        count: entry.git_count as usize,
+                    },
+                    error_count: entry.error_count as usize,
+                    warning_count: entry.warning_count as usize,
+                },
+            );
+        }
+        for entry in response.directory.into_iter().chain(response.children) {
+            snapshot.insert_entry(entry, &self.file_scan_inclusions)?;
+        }
+        page.version = Some(response.version);
+        page.next_after = response.next_after;
+        page.children = projected_entries;
+        self.snapshot = snapshot.clone();
+        drop(lock);
+        cx.emit(Event::UpdatedEntries(Arc::default()));
+        cx.notify();
+        Ok(())
     }
 
     pub fn disconnected_from_host(&mut self) {
@@ -2571,11 +2990,16 @@ impl Snapshot {
             root_name,
             entries_by_path: Default::default(),
             entries_by_id: Default::default(),
+            browser_status: None,
             root_repo_common_dir: None,
             root_repo_is_linked_worktree: false,
             scan_id: 1,
             completed_scan_id: 0,
         }
+    }
+
+    pub fn browser_status(&self, entry: ProjectEntryId) -> Option<BrowserEntryStatus> {
+        self.browser_status.as_ref()?.get(&entry).copied()
     }
 
     pub fn id(&self) -> WorktreeId {
@@ -2616,6 +3040,12 @@ impl Snapshot {
             .collect::<Vec<_>>();
         updated_entries.sort_unstable_by_key(|e| e.id);
 
+        let mut update = self.build_metadata_update(project_id, worktree_id);
+        update.updated_entries = updated_entries;
+        update
+    }
+
+    fn build_metadata_update(&self, project_id: u64, worktree_id: u64) -> proto::UpdateWorktree {
         proto::UpdateWorktree {
             project_id,
             worktree_id,
@@ -2625,7 +3055,7 @@ impl Snapshot {
                 .root_repo_common_dir()
                 .map(|p| p.to_string_lossy().into_owned()),
             root_repo_is_linked_worktree: self.root_repo_is_linked_worktree,
-            updated_entries,
+            updated_entries: Vec::new(),
             removed_entries: Vec::new(),
             scan_id: self.scan_id as u64,
             is_last_update: self.completed_scan_id == self.scan_id,

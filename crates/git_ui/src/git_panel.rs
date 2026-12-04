@@ -9663,7 +9663,8 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
-    fn set_active(&mut self, active: bool, _: &mut Window, _: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| project.set_browser_project_view(Some(active), None, cx));
         if !active {
             self.changes_tree_hovered = false;
         }
