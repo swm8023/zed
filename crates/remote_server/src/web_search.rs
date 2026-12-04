@@ -39,6 +39,7 @@ impl HeadlessProject {
                 project::Search::MAX_SEARCH_RESULT_RANGES,
                 cx,
             )
+            .stream_as_ready()
             .into_handle(query, cx)
             .results(cx)
         });

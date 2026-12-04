@@ -41,6 +41,7 @@ pub struct Search {
     worktree_store: Entity<WorktreeStore>,
     limit: usize,
     kind: SearchKind,
+    stream_as_ready: bool,
 }
 
 /// Represents search setup, before it is actually kicked off with Search::into_results
@@ -130,6 +131,7 @@ impl Search {
             buffer_store,
             worktree_store,
             limit,
+            stream_as_ready: false,
         }
     }
 
@@ -148,6 +150,7 @@ impl Search {
             buffer_store,
             worktree_store,
             limit,
+            stream_as_ready: false,
         }
     }
     pub(crate) fn open_buffers_only(
@@ -160,7 +163,13 @@ impl Search {
             buffer_store,
             worktree_store,
             limit,
+            stream_as_ready: false,
         }
+    }
+
+    pub fn stream_as_ready(mut self) -> Self {
+        self.stream_as_ready = true;
+        self
     }
 
     pub(crate) const MAX_SEARCH_RESULT_FILES: usize = 5_000;
@@ -244,9 +253,18 @@ impl Search {
                             unbounded();
                         let (confirm_contents_will_match_tx, confirm_contents_will_match_rx) =
                             bounded(64);
-                        let (sorted_search_results_tx, sorted_search_results_rx) = unbounded();
+                        let (sorted_search_results_tx, sorted_search_results_rx) =
+                            if self.stream_as_ready {
+                                bounded(128)
+                            } else {
+                                unbounded()
+                            };
 
-                        let (input_paths_tx, input_paths_rx) = unbounded();
+                        let (input_paths_tx, input_paths_rx) = if self.stream_as_ready {
+                            bounded(128)
+                        } else {
+                            unbounded()
+                        };
                         let tasks = vec![
                             cx.spawn(Self::provide_search_paths(
                                 std::mem::take(worktrees),
@@ -264,10 +282,11 @@ impl Search {
                                 cx.clone(),
                             )
                             .boxed_local(),
-                            cx.background_spawn(Self::maintain_sorted_search_results(
+                            cx.background_spawn(Self::forward_matching_paths(
                                 sorted_search_results_rx,
                                 get_buffer_for_full_scan_tx,
                                 self.limit,
+                                self.stream_as_ready,
                             ))
                             .boxed_local(),
                         ];
@@ -429,7 +448,7 @@ impl Search {
                 };
                 let ensure_matches_are_reported_in_order = if should_find_all_matches {
                     Some(
-                        Self::ensure_matched_ranges_are_reported_in_order(sorted_matches_rx, tx)
+                        Self::forward_matched_ranges(sorted_matches_rx, tx, self.stream_as_ready)
                             .boxed_local(),
                     )
                 } else {
@@ -543,15 +562,22 @@ impl Search {
         }
     }
 
-    async fn maintain_sorted_search_results(
+    async fn forward_matching_paths(
         rx: Receiver<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
         paths_for_full_scan: Sender<(ProjectPath, MatchPositionHint)>,
         limit: usize,
+        stream_as_ready: bool,
     ) {
-        let mut rx = pin!(rx);
+        use postage::stream::Stream as _;
+        let matches = rx.map(|mut result| async move { result.recv().await });
+        let mut matches = pin!(if stream_as_ready {
+            matches.buffer_unordered(128).left_stream()
+        } else {
+            matches.buffered(1).right_stream()
+        });
         let mut matched = 0;
-        while let Some(mut next_path_result) = rx.next().await {
-            let Some((successful_path, line_hint)) = next_path_result.next().await else {
+        while let Some(next_path_result) = matches.next().await {
+            let Some((successful_path, line_hint)) = next_path_result else {
                 // This file did not produce a match, hence skip it.
                 continue;
             };
@@ -647,16 +673,23 @@ impl Search {
         .await;
     }
 
-    async fn ensure_matched_ranges_are_reported_in_order(
+    async fn forward_matched_ranges(
         rx: Receiver<oneshot::Receiver<(Entity<Buffer>, Vec<Range<language::Anchor>>)>>,
         tx: Sender<SearchResult>,
+        stream_as_ready: bool,
     ) {
-        use postage::stream::Stream;
+        use postage::stream::Stream as _;
         _ = maybe!(async move {
+            let results = rx.map(|mut result| async move { result.recv().await });
+            let mut results = pin!(if stream_as_ready {
+                results.buffer_unordered(64).left_stream()
+            } else {
+                results.buffered(1).right_stream()
+            });
             let mut matched_buffers = 0;
             let mut matches = 0;
-            while let Ok(mut next_buffer_matches) = rx.recv().await {
-                let Some((buffer, ranges)) = next_buffer_matches.recv().await else {
+            while let Some(next_buffer_matches) = results.next().await {
+                let Some((buffer, ranges)) = next_buffer_matches else {
                     continue;
                 };
 

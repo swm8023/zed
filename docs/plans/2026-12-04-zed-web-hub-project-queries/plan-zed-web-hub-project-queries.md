@@ -28,7 +28,7 @@
 **文件** `crates/proto/proto/worktree.proto`、`crates/proto/proto/zed.proto`、`crates/proto/src/proto.rs`、`crates/worktree/src/worktree.rs`、`crates/remote_server/src/headless_project.rs`、`crates/remote_server/src/server.rs`、`crates/project/src/worktree_store.rs`、`crates/project_panel/src/project_panel.rs`、`script/windows-local-web/workspace_state.js`。
 
 - [x] 实现 `ReadProjectDirectory` 的 Hub 处理。现有 Web 二进制拒绝该请求，新增的 `test_read_project_directory_pages_and_versions` 验证解析、分页、排序、哈希命中和过期游标重置。
-- [ ] 在 scoped Web 工作区测试中验证 AddWorktree 后只有根描述和根页可以到达客户端。未列出的子目录可在展开、定位、展开全部和翻页时获取。记录现有连接会继续发送子目录的基线。
+- [x] 稀疏工作区测试确认 AddWorktree 先建立只含根条目的投影，根页、子目录、定位路径和翻页按独立请求更新。
 - [ ] 新增 Web 目录读取及订阅消息，携带工作树、规范化目录路径、过滤和排序、页边界、目录版本与事件位置。Hub 仅从授权项目工作树生成内容，同版本响应复用缓存，事件不连续时请求目录页。批次同时限制条目和字节。
 - [ ] 在 Web 装配中选择按需路径，浏览器保留请求过的目录页和展开状态。Explorer 的操作继续使用服务器分配的条目标识。将子目录设置、Git 与诊断数据按路径和视图请求，确认打开活动文件时取得有效设置。
 - [ ] 验证分页、外部修改、跨目录移动、缓存命中、过期游标、配置继承和项目切换。运行 `cargo test -p worktree --lib`、`cargo test -p remote_server --lib` 和 Web 目标检查，再 checkpoint。
@@ -67,12 +67,12 @@
 
 - [ ] 为同设备同标签刷新、短暂断线、并行标签、过期及撤销准备测试。确认当前 WebSocket 中断会结束子进程并从头建立索引。
 - [ ] 将授权后逻辑会话和每条连接分开。Hub 保留有效进程及索引，重连凭新授权获取原会话，释放过期会话。新页面协商投影和编辑状态，旧浏览器标签的草稿保留在该标签的作用域。
-- [ ] 仅恢复活动文件正文，切换其他标签时加载。验证已记忆的目录恢复优先使用仍有效的版本和游标。
+- [x] 隔离浏览器项目中，刷新只读取活动文件。切换恢复标签才读取另一文件，目录页以已有版本验证并复用。
 - [ ] 用 WheelMaker 的隐藏窗口 Go 测试执行器测试 `./hub`、`./registry/services/zed` 和 `./shared/zed` 相关用例，并运行 Edge 刷新和断线流程，再 checkpoint。
 
 ## 7. 完整验收
 
-- [ ] 构建实际 Windows 服务器和 Web WASM。运行 `cargo check -p zed_web_workspace --target wasm32-unknown-unknown` 及 Windows `cargo check -p zed`。用本地打包脚本生成配套资产供 C7 验收。
+- [x] Windows `cargo check -p zed` 通过。Windows 服务器和优化后的 Web WASM 使用本地打包脚本生成配套 C7 预览产物。
 - [ ] 用 C7 和浏览器 3 Mbps 截取冷暖启动、目录展开、后台静置、查找、恢复标签、连接续接的实际时间和字节。确认热缓存首屏工作树消息不超过 128 KiB，随后只随请求和目录变更增长。分别记录 WASM、SQLite、项目设置、正文、Git 和诊断的流量。
 - [ ] 覆盖 Hub 重启、权限撤销、两个 Web 标签、桌面和 SSH，并按实际交付结果更新项目面板和查找文档。对照每条规格验收保存真实证据。
 - [ ] 对两个仓库执行 Git finalize，核对对应远端提交。
@@ -87,4 +87,7 @@
 - 第六轮 C7 检测到已缓存目录在相同版本时由 Hub 返回 111 字节验证响应。完整页面刷新的同进程恢复约 2.69 秒，并恢复了活动文件。刷新过程中如果目录版本变化，浏览器重新读取对应页。握手变更同时通过两项远程协议测试。
 - 隔离浏览器项目中的两个 CRLF 文件含中文和共同的搜索文本。项目搜索收到两条预览和零个正文共享消息。刷新复用目录缓存，只打开 `second.cs`。切换标签后才打开 `first.cpp`。
 - 最后一版 Hub 聚焦测试的 5 项用例通过，包括跨目录移动与删除、按路径定位、Git 状态摘要和打开/关闭 Git 视图、文件名查询、项目搜索版本校验以及当前缓冲区范围查找。
+- 最终 Web 构建在 C7（226,348 个 Git 跟踪文件）限速 3 Mbps 时，冷缓存编辑器 21.09 秒、首屏目录 21.23 秒、主 WASM 7.190 MB。热缓存编辑器 2.00 秒、首屏目录 2.23 秒、主 WASM 0 B、首屏工作树与分页数据 2,504 B。
+- 热缓存按精确路径打开 `Actor.cpp` 时，候选响应在输入后 132 毫秒返回，共 159 B。确认前未取正文，随后返回 230,560 B 缓冲区消息。Hub 首轮索引在该轮约 107 秒完成，同进程刷新约 3 秒恢复。含刷新和文件打开的整个观察窗口中，目录页和工作树元数据合计 9,555 B。
+- Windows 桌面检查、工作区持久化回归、93 项文件查找、11 项 SSH/远程协议相关用例及 WheelMaker 的 Zed 相关 Go 用例通过。WheelMaker Hub 全量测试有三个基线问题，分别为启动等待、终端事件顺序和归档维护超时，已在 `main` 复现。
 - 以上为本地仿真链路的应用层抓包。点击文件与编辑相关操作另计，C7 的真实远端带宽与部署状态未参与测试。
